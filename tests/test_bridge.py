@@ -130,8 +130,10 @@ class TestBridgeStoreConcurrency(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(rooms[0]["peers"]), 1)
         self.assertEqual(rooms[0]["peers"][0]["peer"], "win")
         self.assertEqual(rooms[0]["peers"][0]["state"], "waiting")
+        self.assertTrue(rooms[0]["peers"][0]["live_waiting"])
+        self.assertEqual(rooms[0]["waiting_peers"], ["win"])
 
-        await self.store.post_message(
+        post_res = await self.store.post_message(
             "myrepo:feat-win",
             sender="linux",
             body="ready",
@@ -139,6 +141,9 @@ class TestBridgeStoreConcurrency(unittest.IsolatedAsyncioTestCase):
             branch="feat-win",
             task="Adapt Windows installer",
         )
+        self.assertEqual(post_res["waiting_peers"], ["win"])
+        self.assertEqual(post_res["other_peers"][0]["peer"], "win")
+        self.assertTrue(post_res["other_peers"][0]["live_waiting"])
         res = await wait_task
         self.assertEqual(res["status"], "messages")
         rooms_after = self.store.list_rooms(status="open", repo="myrepo")

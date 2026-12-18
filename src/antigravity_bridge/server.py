@@ -113,8 +113,9 @@ Auto-Discovery & Room Pairing (Do NOT ask the user to manually copy/paste or inv
 3. Otherwise derive a deterministic room name from your git context: `<repo>:<branch>` (or `<folder>:<short-task-slug>` if not in a git repo).
 4. Always pass `repo`, `branch`, and `task` on your first post/wait so the other OS can immediately recognize what you are working on.
 5. Use `sender="linux"` on Linux, `sender="win"` on Windows, `sender="mac"` on macOS (add a short suffix like `linux-build` only if multiple agents on the same OS share one room).
-6. Use `bridge_send_and_wait` for turn-by-turn collaboration or `bridge_wait` to listen; if `status=="timeout"`, keep waiting with the same `after_seq` or do local work and re-check `bridge_read`.
-7. Call `bridge_close_room` when done so any waiting peer wakes up immediately with `kind="done"`.
+6. For short waits (<2 min), use `bridge_send_and_wait` or `bridge_wait`. For longer or indefinite waits (avoiding any 8-minute sync timeout cap), launch `bridge_watch.mjs` as an async background command (`node ~/.local/share/antigravity-bridge/bridge_watch.mjs --room <room> --me <sender> --after <seq>`) and end your turn to sleep at zero tokens; the process exits immediately with the peer's message JSON to wake you up automatically.
+7. Check `waiting_peers` / `other_peers` returned by `bridge_post` and `bridge_list_rooms` to see immediately whether the peer is live-waiting (`live_waiting: true`) or idle.
+8. Call `bridge_close_room` when done so any waiting peer wakes up immediately with `kind="done"`.
 """.strip()
 
 

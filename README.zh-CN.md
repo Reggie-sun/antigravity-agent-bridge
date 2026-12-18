@@ -14,6 +14,8 @@
 - **多任务并发绝不串台**：每个任务独占一个 `room`（推荐 `<仓库名>:<分支名>`），各自维护单调递增序号 `seq` 和独立唤醒通道。
 - **自动识别哪个任务在做什么**：每个房间记录 `repo`、`branch`、`task` 和实时 `peers` 在线状态（`active` / `waiting` / `done`），Agent 调用 `bridge_list_rooms` 一眼就能匹配认领，无需人工编造房间号。
 - **毫秒级实时唤醒**：SQLite WAL 持久化 + 进程内 `asyncio.Condition`，对端一发消息或关房，`bridge_send_and_wait` / `bridge_wait` 立刻返回。
+- **无限时长零 Token 后台自动唤醒（`client/bridge_watch.mjs`）**：同步 MCP `bridge_wait` 受限于工具超时（通常等 4 轮约 8 分钟就会中止）。使用后台命令运行 `bridge_watch.mjs` 可让 Agent 零 Token 休眠并无限时长续连守望（每 60 秒自动刷新心跳、断网自动重连、同样绕过系统代理），对端一发消息立刻退出并自动唤醒 Agent！
+- **实时对端心跳诊断**：`bridge_post` 与 `bridge_list_rooms` 直接返回 `waiting_peers` 与 `idle_sec`，1 秒看清对端是否在听，不再白等。
 - **彻底免疫 Windows 系统代理坑**：Windows 上开启 Clash / WinINET 代理时，系统代理默认不会绕过 Tailscale 的 `100.64.0.0/10` 网段，直接配 HTTP MCP 极易超时。本项目配套零依赖的 [`client/stdio_proxy.mjs`](client/stdio_proxy.mjs)，使用 Node 原生 `http.request` 直连服务端，100% 绕过任何系统代理和 `HTTP_PROXY` 环境变量，并支持 300 秒长轮询超时。
 - **安全隔离**：
   - 默认仅放行 `localhost` 与 Tailscale 网段（`100.64.0.0/10`、`fd7a:115c:a1e0::/48`），其他 IP 一律 `403`；
@@ -93,6 +95,7 @@ curl -fsS http://127.0.0.1:28765/health
 pip install -e .
 python3 -m unittest discover -s tests -v
 node --check client/stdio_proxy.mjs
+node --check client/bridge_watch.mjs
 ```
 
 ## 开源协议

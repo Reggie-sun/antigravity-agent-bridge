@@ -14,7 +14,8 @@ fi
 
 mkdir -p "$INSTALL_DIR"
 cp "$REPO_DIR/client/stdio_proxy.mjs" "$INSTALL_DIR/stdio_proxy.mjs"
-chmod +x "$INSTALL_DIR/stdio_proxy.mjs"
+cp "$REPO_DIR/client/bridge_watch.mjs" "$INSTALL_DIR/bridge_watch.mjs"
+chmod +x "$INSTALL_DIR/stdio_proxy.mjs" "$INSTALL_DIR/bridge_watch.mjs"
 
 if command -v uv >/dev/null 2>&1; then
   uv venv "$INSTALL_DIR/.venv" --python 3.11+ >/dev/null 2>&1 || uv venv "$INSTALL_DIR/.venv"

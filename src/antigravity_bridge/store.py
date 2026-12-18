@@ -19,6 +19,30 @@ def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
 
 
+def _idle_seconds(iso_ts: str | None) -> int | None:
+    if not iso_ts:
+        return None
+    try:
+        dt = datetime.fromisoformat(iso_ts)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        delta = (datetime.now(timezone.utc) - dt).total_seconds()
+        return max(0, int(delta))
+    except ValueError:
+        return None
+
+
+def _enrich_peers(rows: list[sqlite3.Row]) -> list[dict[str, Any]]:
+    peers: list[dict[str, Any]] = []
+    for row in rows:
+        item = dict(row)
+        idle = _idle_seconds(item.get("last_seen"))
+        item["idle_sec"] = idle
+        item["live_waiting"] = bool(item.get("state") == "waiting" and idle is not None and idle <= 180)
+        peers.append(item)
+    return peers
+
+
 def _clean_room(room: str) -> str:
     cleaned = room.strip()
     if not cleaned:
@@ -334,7 +358,8 @@ class BridgeStore:
                     """,
                     (r["name"],),
                 ).fetchall()
-                peers = [dict(p) for p in peer_rows]
+                peers = _enrich_peers(peer_rows)
+                waiting_peers = [p["peer"] for p in peers if p["live_waiting"]]
                 preview = last["body"][:160] if last is not None else ""
                 result.append(
                     {
@@ -345,6 +370,7 @@ class BridgeStore:
                         "task": r["task"] or r["description"],
                         "summary": r["summary"],
                         "peers": peers,
+                        "waiting_peers": waiting_peers,
                         "message_count": count_row["cnt"] if count_row else 0,
                         "latest_seq": last["seq"] if last else 0,
                         "last_sender": last["sender"] if last else None,
@@ -456,11 +482,22 @@ class BridgeStore:
                     """,
                     (clean_room, next_seq, clean_sender, clean_kind, body, meta_str, now),
                 )
+                other_peer_rows = self._conn.execute(
+                    """
+                    SELECT peer, os, repo, branch, cwd, task, state, last_seen
+                    FROM peers
+                    WHERE room = ? AND peer != ?
+                    ORDER BY last_seen DESC
+                    """,
+                    (clean_room, clean_sender),
+                ).fetchall()
                 self._conn.execute("COMMIT")
             except Exception:
                 self._conn.execute("ROLLBACK")
                 raise
 
+        other_peers = _enrich_peers(other_peer_rows)
+        waiting_peers = [p["peer"] for p in other_peers if p["live_waiting"]]
         return {
             "ok": True,
             "room": clean_room,
@@ -468,6 +505,16 @@ class BridgeStore:
             "sender": clean_sender,
             "kind": clean_kind,
             "created_at": now,
+            "waiting_peers": waiting_peers,
+            "other_peers": [
+                {
+                    "peer": p["peer"],
+                    "state": p["state"],
+                    "idle_sec": p["idle_sec"],
+                    "live_waiting": p["live_waiting"],
+                }
+                for p in other_peers
+            ],
         }
 
     async def post_message(
@@ -549,13 +596,15 @@ class BridgeStore:
                 ).fetchall()
 
         messages = [self._row_to_message(row) for row in rows]
+        peers = _enrich_peers(peer_rows)
         return {
             "room": clean_room,
             "room_status": room_row["status"] if room_row else "new",
             "repo": room_row["repo"] if room_row else "",
             "branch": room_row["branch"] if room_row else "",
             "task": (room_row["task"] or room_row["description"]) if room_row else "",
-            "peers": [dict(p) for p in peer_rows],
+            "peers": peers,
+            "waiting_peers": [p["peer"] for p in peers if p["live_waiting"]],
             "after_seq": safe_after,
             "latest_seq": latest_seq,
             "messages": messages,

@@ -17,14 +17,20 @@ if (-not $NodePath) {
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $srcProxy = Join-Path $repoRoot "client\stdio_proxy.mjs"
+$srcWatch = Join-Path $repoRoot "client\bridge_watch.mjs"
 if (-not (Test-Path $srcProxy)) {
     throw "Cannot find $srcProxy"
+}
+if (-not (Test-Path $srcWatch)) {
+    throw "Cannot find $srcWatch"
 }
 
 $installDir = Join-Path $env:USERPROFILE ".local\share\antigravity-bridge"
 New-Item -ItemType Directory -Force -Path $installDir | Out-Null
 $dstProxy = Join-Path $installDir "stdio_proxy.mjs"
+$dstWatch = Join-Path $installDir "bridge_watch.mjs"
 Copy-Item -Path $srcProxy -Destination $dstProxy -Force
+Copy-Item -Path $srcWatch -Destination $dstWatch -Force
 
 $cfgDir = Join-Path $env:USERPROFILE ".gemini\config"
 New-Item -ItemType Directory -Force -Path $cfgDir | Out-Null
