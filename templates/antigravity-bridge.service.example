@@ -1,0 +1,15 @@
+[Unit]
+Description=Antigravity Cross-Machine Agent Bridge (MCP Streamable HTTP)
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/.local/share/antigravity-bridge
+EnvironmentFile=%h/.local/share/antigravity-bridge/bridge.env
+ExecStart=%h/.local/share/antigravity-bridge/.venv/bin/antigravity-bridge
+Restart=always
+RestartSec=2
+TimeoutStopSec=5
+
+[Install]
+WantedBy=default.target

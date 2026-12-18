@@ -1,0 +1,271 @@
+"""Unit and end-to-end tests for antigravity-agent-bridge."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+from starlette.testclient import TestClient
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+from antigravity_bridge.server import build_app, is_allowed_client_ip, parse_allowed_networks
+from antigravity_bridge.store import BridgeStore
+
+
+class TestIpAllowlist(unittest.TestCase):
+    def test_allowed_ips(self) -> None:
+        self.assertTrue(is_allowed_client_ip("127.0.0.1"))
+        self.assertTrue(is_allowed_client_ip("::1"))
+        self.assertTrue(is_allowed_client_ip("100.64.0.10"))
+        self.assertTrue(is_allowed_client_ip("100.120.42.7"))
+        self.assertTrue(is_allowed_client_ip("::ffff:100.64.0.10"))
+        self.assertTrue(is_allowed_client_ip("fd7a:115c:a1e0::1234:5678"))
+
+    def test_blocked_ips(self) -> None:
+        self.assertFalse(is_allowed_client_ip(None))
+        self.assertFalse(is_allowed_client_ip(""))
+        self.assertFalse(is_allowed_client_ip("192.168.1.50"))
+        self.assertFalse(is_allowed_client_ip("8.8.8.8"))
+        self.assertFalse(is_allowed_client_ip("10.0.0.5"))
+
+    def test_custom_lan_network_override(self) -> None:
+        nets = parse_allowed_networks("127.0.0.0/8,192.168.0.0/16")
+        self.assertTrue(is_allowed_client_ip("192.168.1.50", nets))
+        self.assertFalse(is_allowed_client_ip("10.0.0.5", nets))
+
+
+class TestBridgeStoreConcurrency(unittest.IsolatedAsyncioTestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.db_path = Path(self._tmp.name) / "bridge.db"
+        self.store = BridgeStore(self.db_path)
+
+    def tearDown(self) -> None:
+        self.store.close()
+        self._tmp.cleanup()
+
+    async def test_room_isolation_concurrent_waiters(self) -> None:
+        wait_a = asyncio.create_task(
+            self.store.wait_for_messages("task-a", me="win", after_seq=0, timeout_sec=5)
+        )
+        wait_b = asyncio.create_task(
+            self.store.wait_for_messages("task-b", me="win", after_seq=0, timeout_sec=1)
+        )
+        await asyncio.sleep(0.05)
+
+        await self.store.post_message("task-a", sender="linux", body="hello task A", kind="ask")
+        res_a = await wait_a
+        self.assertEqual(res_a["status"], "messages")
+        self.assertEqual(len(res_a["messages"]), 1)
+        self.assertEqual(res_a["messages"][0]["body"], "hello task A")
+
+        res_b = await wait_b
+        self.assertEqual(res_b["status"], "timeout")
+        self.assertEqual(res_b["messages"], [])
+
+    async def test_send_and_wait_roundtrip(self) -> None:
+        async def win_peer() -> None:
+            incoming = await self.store.wait_for_messages("sync-1", me="win", after_seq=0, timeout_sec=5)
+            self.assertEqual(incoming["status"], "messages")
+            last_seq = incoming["latest_seq"]
+            await self.store.post_message(
+                "sync-1",
+                sender="win",
+                body=f"tested after seq {last_seq}: PASS",
+                kind="result",
+                meta={"exit_code": 0},
+            )
+
+        peer_task = asyncio.create_task(win_peer())
+        await asyncio.sleep(0.05)
+        reply = await self.store.send_and_wait(
+            "sync-1",
+            sender="linux",
+            body="please test commit abc123",
+            kind="ask",
+            timeout_sec=5,
+        )
+        await peer_task
+        self.assertEqual(reply["status"], "messages")
+        self.assertEqual(reply["sent_seq"], 1)
+        self.assertEqual(reply["messages"][0]["sender"], "win")
+        self.assertIn("PASS", reply["messages"][0]["body"])
+        self.assertEqual(reply["messages"][0]["meta"]["exit_code"], 0)
+
+    async def test_close_room_wakes_waiter(self) -> None:
+        waiter = asyncio.create_task(
+            self.store.wait_for_messages("close-test", me="win", after_seq=0, timeout_sec=5)
+        )
+        await asyncio.sleep(0.05)
+        closed = await self.store.close_room("close-test", sender="linux", summary="All green")
+        self.assertEqual(closed["room_status"], "closed")
+        res = await waiter
+        self.assertEqual(res["status"], "messages")
+        self.assertEqual(res["messages"][0]["kind"], "done")
+        self.assertIn("All green", res["messages"][0]["body"])
+
+    async def test_room_auto_discovery_metadata_and_peers(self) -> None:
+        wait_task = asyncio.create_task(
+            self.store.wait_for_messages(
+                "myrepo:feat-win",
+                me="win",
+                after_seq=0,
+                timeout_sec=3,
+                repo="myrepo",
+                branch="feat-win",
+                task="Adapt Windows installer",
+            )
+        )
+        await asyncio.sleep(0.05)
+
+        rooms = self.store.list_rooms(status="open", repo="myrepo", branch="feat-win")
+        self.assertEqual(len(rooms), 1)
+        self.assertEqual(rooms[0]["room"], "myrepo:feat-win")
+        self.assertEqual(rooms[0]["task"], "Adapt Windows installer")
+        self.assertEqual(len(rooms[0]["peers"]), 1)
+        self.assertEqual(rooms[0]["peers"][0]["peer"], "win")
+        self.assertEqual(rooms[0]["peers"][0]["state"], "waiting")
+
+        await self.store.post_message(
+            "myrepo:feat-win",
+            sender="linux",
+            body="ready",
+            repo="myrepo",
+            branch="feat-win",
+            task="Adapt Windows installer",
+        )
+        res = await wait_task
+        self.assertEqual(res["status"], "messages")
+        rooms_after = self.store.list_rooms(status="open", repo="myrepo")
+        peer_names = {p["peer"] for p in rooms_after[0]["peers"]}
+        self.assertEqual(peer_names, {"linux", "win"})
+
+
+class TestHttpMcpEndpoint(unittest.TestCase):
+    def test_streamable_http_mcp_and_health(self) -> None:
+        token = "testtoken_0123456789abcdef"
+        with tempfile.TemporaryDirectory() as tmpdir:
+            app, store = build_app(
+                db_path=Path(tmpdir) / "bridge.db",
+                token=token,
+                allowed_hosts=["testserver", "testserver:*", "127.0.0.1:*"],
+            )
+            try:
+                with TestClient(app, client=("127.0.0.1", 50000)) as client:
+                    r_health = client.get("/health")
+                    self.assertEqual(r_health.status_code, 200)
+                    self.assertTrue(r_health.json()["ok"])
+
+                    r_bad = client.post(
+                        "/mcp/wrongtoken",
+                        json={"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+                        headers={"Accept": "application/json, text/event-stream"},
+                    )
+                    self.assertEqual(r_bad.status_code, 404)
+
+                    url = f"/mcp/{token}"
+                    headers = {
+                        "Accept": "application/json, text/event-stream",
+                        "Content-Type": "application/json",
+                    }
+                    r_init = client.post(
+                        url,
+                        headers=headers,
+                        json={
+                            "jsonrpc": "2.0",
+                            "id": 1,
+                            "method": "initialize",
+                            "params": {
+                                "protocolVersion": "2025-03-26",
+                                "capabilities": {},
+                                "clientInfo": {"name": "test", "version": "1.0"},
+                            },
+                        },
+                    )
+                    self.assertEqual(r_init.status_code, 200, r_init.text)
+                    self.assertEqual(r_init.json()["result"]["serverInfo"]["name"], "agent-bridge")
+
+                    r_tools = client.post(
+                        url,
+                        headers=headers,
+                        json={"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+                    )
+                    self.assertEqual(r_tools.status_code, 200, r_tools.text)
+                    tool_names = {t["name"] for t in r_tools.json()["result"]["tools"]}
+                    self.assertTrue(
+                        {
+                            "bridge_list_rooms",
+                            "bridge_post",
+                            "bridge_read",
+                            "bridge_wait",
+                            "bridge_send_and_wait",
+                            "bridge_close_room",
+                        }.issubset(tool_names)
+                    )
+
+                    r_post = client.post(
+                        url,
+                        headers=headers,
+                        json={
+                            "jsonrpc": "2.0",
+                            "id": 3,
+                            "method": "tools/call",
+                            "params": {
+                                "name": "bridge_post",
+                                "arguments": {
+                                    "room": "http-e2e",
+                                    "sender": "linux",
+                                    "body": "ping from linux",
+                                    "kind": "ask",
+                                    "repo": "demo-repo",
+                                    "branch": "main",
+                                    "task": "E2E test",
+                                },
+                            },
+                        },
+                    )
+                    self.assertEqual(r_post.status_code, 200, r_post.text)
+                    r_read = client.post(
+                        url,
+                        headers=headers,
+                        json={
+                            "jsonrpc": "2.0",
+                            "id": 4,
+                            "method": "tools/call",
+                            "params": {
+                                "name": "bridge_read",
+                                "arguments": {"room": "http-e2e", "after_seq": 0},
+                            },
+                        },
+                    )
+                    self.assertEqual(r_read.status_code, 200, r_read.text)
+                    parsed = json.loads(r_read.json()["result"]["content"][0]["text"])
+                    self.assertEqual(parsed["latest_seq"], 1)
+                    self.assertEqual(parsed["repo"], "demo-repo")
+                    self.assertEqual(parsed["messages"][0]["body"], "ping from linux")
+            finally:
+                store.close()
+
+    def test_non_allowlisted_client_is_blocked(self) -> None:
+        token = "testtoken_0123456789abcdef"
+        with tempfile.TemporaryDirectory() as tmpdir:
+            app, store = build_app(
+                db_path=Path(tmpdir) / "bridge.db",
+                token=token,
+                allowed_hosts=["testserver", "testserver:*", "127.0.0.1:*"],
+            )
+            try:
+                with TestClient(app, client=("192.168.1.50", 50000)) as blocked_client:
+                    r_blocked = blocked_client.get("/health")
+                    self.assertEqual(r_blocked.status_code, 403)
+            finally:
+                store.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

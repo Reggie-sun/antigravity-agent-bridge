@@ -1,0 +1,344 @@
+"""Cross-machine Antigravity Agent Bridge (Streamable HTTP MCP server)."""
+
+from __future__ import annotations
+
+import ipaddress
+import os
+import shutil
+import socket
+import subprocess
+from pathlib import Path
+from typing import Any, Sequence
+
+import uvicorn
+from mcp.server.mcpserver import MCPServer
+from mcp.server.transport_security import TransportSecuritySettings
+from starlette.requests import Request
+from starlette.responses import JSONResponse
+from starlette.types import ASGIApp, Receive, Scope, Send
+
+from antigravity_bridge.store import BridgeStore
+
+
+DEFAULT_ALLOWED_NETWORKS = (
+    ipaddress.ip_network("127.0.0.0/8"),
+    ipaddress.ip_network("::1/128"),
+    ipaddress.ip_network("100.64.0.0/10"),  # Tailscale IPv4 CGNAT range
+    ipaddress.ip_network("fd7a:115c:a1e0::/48"),  # Tailscale IPv6 ULA range
+)
+
+
+def parse_allowed_networks(raw: str | None) -> tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...]:
+    if not raw or not raw.strip():
+        return DEFAULT_ALLOWED_NETWORKS
+    nets = []
+    for item in raw.split(","):
+        cleaned = item.strip()
+        if cleaned:
+            nets.append(ipaddress.ip_network(cleaned, strict=False))
+    return tuple(nets) if nets else DEFAULT_ALLOWED_NETWORKS
+
+
+def is_allowed_client_ip(
+    host: str | None,
+    allowed_networks: Sequence[ipaddress.IPv4Network | ipaddress.IPv6Network] = DEFAULT_ALLOWED_NETWORKS,
+) -> bool:
+    if not host:
+        return False
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return any(ip in net for net in allowed_networks)
+
+
+def detect_default_allowed_hosts() -> list[str]:
+    hosts = ["127.0.0.1:*", "localhost:*", "[::1]:*"]
+    hostname = socket.gethostname().strip()
+    if hostname:
+        hosts.append(f"{hostname}:*")
+    ts_bin = shutil.which("tailscale")
+    if ts_bin:
+        try:
+            res = subprocess.run(
+                [ts_bin, "ip", "-4"],
+                capture_output=True,
+                text=True,
+                timeout=3,
+                check=False,
+            )
+            for line in res.stdout.splitlines():
+                ip_str = line.strip()
+                if ip_str:
+                    hosts.append(f"{ip_str}:*")
+        except OSError:
+            pass
+    # Deduplicate preserving order
+    return list(dict.fromkeys(hosts))
+
+
+class ClientIpAllowlistMiddleware:
+    """Reject any HTTP/WebSocket request not originating from allowed CIDR networks."""
+
+    def __init__(
+        self,
+        app: ASGIApp,
+        allowed_networks: Sequence[ipaddress.IPv4Network | ipaddress.IPv6Network] = DEFAULT_ALLOWED_NETWORKS,
+    ) -> None:
+        self.app = app
+        self.allowed_networks = tuple(allowed_networks)
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] in {"http", "websocket"}:
+            client = scope.get("client")
+            client_host = client[0] if client else None
+            if not is_allowed_client_ip(client_host, self.allowed_networks):
+                response = JSONResponse(
+                    {"error": "forbidden", "detail": "client IP not in allowlist"},
+                    status_code=403,
+                )
+                await response(scope, receive, send)
+                return
+        await self.app(scope, receive, send)
+
+
+BRIDGE_INSTRUCTIONS = """
+Cross-machine Agent Bridge connecting concurrent Linux, Windows, and macOS AI coding sessions.
+
+Auto-Discovery & Room Pairing (Do NOT ask the user to manually copy/paste or invent room IDs):
+1. Before creating a room, call `bridge_list_rooms(status="open")` to see all active cross-OS tasks (`repo`, `branch`, `task`, active `peers`, and `latest_seq`).
+2. If an open room already matches your current repo/branch/task, join it directly.
+3. Otherwise derive a deterministic room name from your git context: `<repo>:<branch>` (or `<folder>:<short-task-slug>` if not in a git repo).
+4. Always pass `repo`, `branch`, and `task` on your first post/wait so the other OS can immediately recognize what you are working on.
+5. Use `sender="linux"` on Linux, `sender="win"` on Windows, `sender="mac"` on macOS (add a short suffix like `linux-build` only if multiple agents on the same OS share one room).
+6. Use `bridge_send_and_wait` for turn-by-turn collaboration or `bridge_wait` to listen; if `status=="timeout"`, keep waiting with the same `after_seq` or do local work and re-check `bridge_read`.
+7. Call `bridge_close_room` when done so any waiting peer wakes up immediately with `kind="done"`.
+""".strip()
+
+
+def build_app(
+    db_path: str | Path,
+    token: str,
+    allowed_hosts: list[str] | None = None,
+    allowed_networks: Sequence[ipaddress.IPv4Network | ipaddress.IPv6Network] = DEFAULT_ALLOWED_NETWORKS,
+) -> tuple[ASGIApp, BridgeStore]:
+    if not token or len(token.strip()) < 16:
+        raise ValueError("BRIDGE_TOKEN must be at least 16 characters")
+
+    store = BridgeStore(db_path)
+    mcp = MCPServer(
+        name="agent-bridge",
+        title="Antigravity Cross-Machine Agent Bridge",
+        instructions=BRIDGE_INSTRUCTIONS,
+    )
+
+    @mcp.tool(
+        name="bridge_list_rooms",
+        description=(
+            "List bridge rooms with repo, branch, task description, active peers (and whether each peer "
+            "is active/waiting/done), latest_seq, and last message preview. Use this first to auto-discover "
+            "which concurrent task belongs to which room. Optional filters: status ('open'|'closed'|'all'), "
+            "repo, branch."
+        ),
+    )
+    async def bridge_list_rooms(
+        status: str = "open",
+        repo: str | None = None,
+        branch: str | None = None,
+    ) -> dict[str, Any]:
+        rooms = store.list_rooms(status=status, repo=repo, branch=branch)
+        return {"status_filter": status, "rooms": rooms}
+
+    @mcp.tool(
+        name="bridge_post",
+        description=(
+            "Post a message to a task room (auto-creates room if needed), update room/peer context "
+            "(repo, branch, task, cwd), and immediately wake any peer waiting in that room. "
+            "kind is one of: msg, ask, reply, result, handoff, blocker, done."
+        ),
+    )
+    async def bridge_post(
+        room: str,
+        sender: str,
+        body: str,
+        kind: str = "msg",
+        meta: dict[str, Any] | None = None,
+        description: str | None = None,
+        repo: str | None = None,
+        branch: str | None = None,
+        task: str | None = None,
+        cwd: str | None = None,
+    ) -> dict[str, Any]:
+        return await store.post_message(
+            room=room,
+            sender=sender,
+            body=body,
+            kind=kind,
+            meta=meta,
+            description=description,
+            repo=repo,
+            branch=branch,
+            task=task,
+            cwd=cwd,
+        )
+
+    @mcp.tool(
+        name="bridge_read",
+        description=(
+            "Non-blocking read of messages and active peer states in a room with seq > after_seq. "
+            "Optionally pass exclude_sender (e.g. your own sender id) to only see peer messages."
+        ),
+    )
+    async def bridge_read(
+        room: str,
+        after_seq: int = 0,
+        limit: int = 50,
+        exclude_sender: str | None = None,
+    ) -> dict[str, Any]:
+        return store.read_messages(
+            room=room,
+            after_seq=after_seq,
+            limit=limit,
+            exclude_sender=exclude_sender,
+        )
+
+    @mcp.tool(
+        name="bridge_wait",
+        description=(
+            "Register yourself as waiting in `room` (with optional repo/branch/task/cwd context) and "
+            "long-poll for new peer messages with seq > after_seq (excluding `me` by default). "
+            "Returns immediately if unread messages exist, wakes immediately when peer posts, "
+            "or returns status='timeout' after timeout_sec (1..240, default 90)."
+        ),
+    )
+    async def bridge_wait(
+        room: str,
+        me: str,
+        after_seq: int = 0,
+        timeout_sec: int = 90,
+        include_self: bool = False,
+        repo: str | None = None,
+        branch: str | None = None,
+        task: str | None = None,
+        cwd: str | None = None,
+    ) -> dict[str, Any]:
+        return await store.wait_for_messages(
+            room=room,
+            me=me,
+            after_seq=after_seq,
+            timeout_sec=timeout_sec,
+            include_self=include_self,
+            repo=repo,
+            branch=branch,
+            task=task,
+            cwd=cwd,
+        )
+
+    @mcp.tool(
+        name="bridge_send_and_wait",
+        description=(
+            "Post a message to `room` as `sender` (with optional repo/branch/task/cwd context) and "
+            "immediately block until a peer replies (seq > sent_seq). Ideal for turn-by-turn "
+            "cross-OS collaboration."
+        ),
+    )
+    async def bridge_send_and_wait(
+        room: str,
+        sender: str,
+        body: str,
+        kind: str = "ask",
+        timeout_sec: int = 90,
+        meta: dict[str, Any] | None = None,
+        description: str | None = None,
+        repo: str | None = None,
+        branch: str | None = None,
+        task: str | None = None,
+        cwd: str | None = None,
+    ) -> dict[str, Any]:
+        return await store.send_and_wait(
+            room=room,
+            sender=sender,
+            body=body,
+            kind=kind,
+            timeout_sec=timeout_sec,
+            meta=meta,
+            description=description,
+            repo=repo,
+            branch=branch,
+            task=task,
+            cwd=cwd,
+        )
+
+    @mcp.tool(
+        name="bridge_close_room",
+        description=(
+            "Mark a room as closed with a summary and post a kind='done' notice to wake up "
+            "any peer currently waiting in that room."
+        ),
+    )
+    async def bridge_close_room(
+        room: str,
+        sender: str = "system",
+        summary: str = "",
+    ) -> dict[str, Any]:
+        return await store.close_room(room=room, sender=sender, summary=summary)
+
+    @mcp.custom_route("/health", methods=["GET"])
+    async def health_check(_request: Request) -> JSONResponse:
+        open_rooms = store.list_rooms(status="open")
+        return JSONResponse({"ok": True, "service": "antigravity-agent-bridge", "open_rooms": len(open_rooms)})
+
+    hosts = allowed_hosts if allowed_hosts is not None else detect_default_allowed_hosts()
+    enable_rebinding = "*" not in hosts
+    security = TransportSecuritySettings(
+        enable_dns_rebinding_protection=enable_rebinding,
+        allowed_hosts=[] if not enable_rebinding else hosts,
+    )
+    starlette_app = mcp.streamable_http_app(
+        streamable_http_path=f"/mcp/{token.strip()}",
+        json_response=True,
+        stateless_http=True,
+        transport_security=security,
+    )
+    wrapped = ClientIpAllowlistMiddleware(starlette_app, allowed_networks=allowed_networks)
+    return wrapped, store
+
+
+def main() -> None:
+    base_dir = Path(os.environ.get("BRIDGE_DIR", Path.home() / ".local/share/antigravity-bridge"))
+    db_path = Path(os.environ.get("BRIDGE_DB", base_dir / "bridge.db"))
+    token = os.environ.get("BRIDGE_TOKEN", "").strip()
+    if not token:
+        raise SystemExit("BRIDGE_TOKEN environment variable is required")
+    host = os.environ.get("BRIDGE_HOST", "0.0.0.0")
+    port = int(os.environ.get("BRIDGE_PORT", "28765"))
+    extra_hosts = [
+        h.strip()
+        for h in os.environ.get("BRIDGE_ALLOWED_HOSTS", "").split(",")
+        if h.strip()
+    ]
+    allowed_hosts = list(dict.fromkeys([*detect_default_allowed_hosts(), *extra_hosts]))
+    allowed_networks = parse_allowed_networks(os.environ.get("BRIDGE_ALLOWED_NETWORKS"))
+    app, store = build_app(
+        db_path=db_path,
+        token=token,
+        allowed_hosts=allowed_hosts,
+        allowed_networks=allowed_networks,
+    )
+    try:
+        uvicorn.run(
+            app,
+            host=host,
+            port=port,
+            log_level="info",
+            access_log=False,
+            timeout_graceful_shutdown=3,
+        )
+    finally:
+        store.close()
+
+
+if __name__ == "__main__":
+    main()

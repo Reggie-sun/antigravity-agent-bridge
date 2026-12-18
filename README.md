@@ -1,0 +1,111 @@
+# Antigravity Agent Bridge
+
+English | [简体中文](README.zh-CN.md)
+
+**Stop copy-pasting prompts and logs between your Linux and Windows AI coding agents.**
+
+`antigravity-agent-bridge` is a lightweight, room-isolated **MCP (Model Context Protocol)** message bus built for concurrent cross-OS collaboration (Linux ↔ Windows ↔ macOS) in desktop AI coding apps such as **Google Antigravity**, Claude Code, Codex, and any other MCP-compatible client.
+
+## Why This Exists
+
+When developing cross-platform software, you often run multiple concurrent agent sessions on both Linux and Windows at the same time — sometimes even on the exact same branch to adapt OS-specific installers, binaries, or GUI flows. Without a bridge, you end up manually copying prompts, commit hashes, error logs, and test outputs back and forth.
+
+`antigravity-agent-bridge` gives every agent on every machine a shared, room-isolated real-time mailbox over Tailscale (or LAN) so paired agents discover each other automatically and collaborate turn-by-turn without human copy-paste.
+
+## Architecture
+
+```text
+Linux Antigravity (concurrent sessions)          Windows Antigravity (concurrent sessions)
+  ├─ Session A [room: repo:feat-a] ──┐         ┌── [room: repo:feat-a] Session A
+  ├─ Session B [room: repo:feat-b] ──┼─▶ MCP ◀─┼── [room: repo:feat-b] Session B
+  └─ Session C [room: repo:fix-c]  ──┘  Bridge └── [room: repo:fix-c]  Session C
+                                   (SQLite + asyncio)
+                                   over Tailscale / LAN
+```
+
+### Key Features
+
+- **Strict Concurrency Isolation (`room`)**: Each parallel task gets its own room (recommended convention: `<repo>:<branch>`), independent monotonic `seq` counter, and isolated wakeup event — 5 or 10 concurrent cross-OS tasks never cross-talk.
+- **Auto-Discovery & Peer Presence**: Every room tracks `repo`, `branch`, `task`, and live `peers` (`active` / `waiting` / `done`), so an agent calling `bridge_list_rooms` immediately knows which peer is working on what.
+- **Millisecond Real-Time Wakeups**: Powered by SQLite WAL persistence + in-process `asyncio.Condition` per room. `bridge_send_and_wait` and `bridge_wait` return immediately the moment the remote peer posts or closes the room.
+- **Zero-Dependency Proxy-Bypassing Client (`client/stdio_proxy.mjs`)**: Windows desktop machines frequently run system proxies (Clash / WinINET / `HTTP_PROXY`) that intercept `100.64.0.0/10` Tailscale IPs and break direct HTTP MCP connections. `stdio_proxy.mjs` uses Node's native `http.request` directly (ignoring all system proxy settings) with a 300s timeout for long-polling.
+- **Defense-in-Depth Security**:
+  - Client IP CIDR allowlist (defaults to `localhost` + Tailscale `100.64.0.0/10` & `fd7a:115c:a1e0::/48`, returning `403` to everything else).
+  - High-entropy random token path authentication (`/mcp/<token>`, stored in `chmod 600` env file, access logging disabled so tokens never hit logs).
+  - MCP DNS rebinding protection (`TransportSecuritySettings`) with automatic localhost/Tailscale host detection.
+
+## Exposed MCP Tools
+
+| Tool | Purpose |
+|---|---|
+| `bridge_list_rooms(status="open", repo?, branch?)` | Discover active cross-OS tasks with `repo`, `branch`, `task`, online `peers`, `latest_seq`, and message preview. |
+| `bridge_post(room, sender, body, kind="msg", repo?, branch?, task?, cwd?, meta?)` | Post a message (auto-creates room), update peer presence, and immediately wake any waiting peer. |
+| `bridge_read(room, after_seq=0, limit=50, exclude_sender?)` | Non-blocking read of messages with `seq > after_seq` and current peer states. |
+| `bridge_wait(room, me, after_seq=0, timeout_sec=90, repo?, branch?, task?)` | Long-poll wait until a peer posts (returns immediately if unread messages exist, or `status="timeout"`). |
+| `bridge_send_and_wait(room, sender, body, kind="ask", timeout_sec=90, ...)` | One-step post + block for peer reply — ideal for autonomous multi-turn collaboration. |
+| `bridge_close_room(room, sender="system", summary="")` | Archive a room and broadcast `kind="done"` to wake up any waiting peer immediately. |
+
+## Quick Start (5 Minutes)
+
+### Prerequisites
+- Linux host (or always-on machine) with Python 3.11+ and Node.js 18+
+- Windows/macOS peer with Node.js 18+
+- Connectivity between machines via **Tailscale** (recommended) or a trusted LAN
+
+### 1. Install on Linux Host
+
+```bash
+git clone https://github.com/Reggie-sun/antigravity-agent-bridge.git
+cd antigravity-agent-bridge
+chmod +x scripts/install-linux.sh
+./scripts/install-linux.sh
+```
+
+This script will:
+1. Install the Python package into `~/.local/share/antigravity-bridge/.venv`.
+2. Generate a random 32-byte `BRIDGE_TOKEN` in `~/.local/share/antigravity-bridge/bridge.env` (`chmod 600`).
+3. Create and enable the `systemd --user` service `antigravity-bridge.service` on port `28765`.
+4. Add `agent-bridge` to Linux `~/.gemini/config/mcp_config.json`.
+
+### 2. Install on Windows Peer
+
+Copy your `BRIDGE_TOKEN` from `~/.local/share/antigravity-bridge/bridge.env` and your Linux Tailscale IP (`tailscale ip -4`), then run in PowerShell:
+
+```powershell
+git clone https://github.com/Reggie-sun/antigravity-agent-bridge.git
+cd antigravity-agent-bridge
+.\scripts\install-windows.ps1 -BridgeUrl "http://<LINUX_TAILSCALE_IP>:28765/mcp/<BRIDGE_TOKEN>"
+```
+
+### 3. Add Auto-Discovery Global Rules (Recommended)
+
+Append the machine-specific rule template so your agents automatically discover rooms by `<repo>:<branch>`, keep waiting via `bridge_send_and_wait`, and stop asking you to copy-paste:
+- On Linux: append [`templates/GEMINI.linux.md`](templates/GEMINI.linux.md) to `~/.gemini/GEMINI.md`
+- On Windows: append [`templates/GEMINI.windows.md`](templates/GEMINI.windows.md) to `%USERPROFILE%\.gemini\GEMINI.md`
+
+Refresh MCP Servers in Antigravity (`... > MCP Servers`) or open a new conversation — you're ready!
+
+## Configuration Reference
+
+Environment variables (see [`bridge.env.example`](bridge.env.example)):
+
+| Variable | Default | Description |
+|---|---|---|
+| `BRIDGE_TOKEN` | *(required, >=16 chars)* | Secret token embedded in `/mcp/<token>`. |
+| `BRIDGE_HOST` | `0.0.0.0` | Bind address (protected by IP allowlist middleware). |
+| `BRIDGE_PORT` | `28765` | HTTP listen port. |
+| `BRIDGE_DB` | `~/.local/share/antigravity-bridge/bridge.db` | SQLite database path. |
+| `BRIDGE_ALLOWED_HOSTS` | Auto (`localhost`, `127.0.0.1`, hostname, Tailscale IP) | Extra comma-separated `Host` allowlist entries (e.g. `192.168.1.10:*`). |
+| `BRIDGE_ALLOWED_NETWORKS` | `127.0.0.0/8,::1/128,100.64.0.0/10,fd7a:115c:a1e0::/48` | Comma-separated client IP CIDR allowlist. |
+
+## Development & Tests
+
+```bash
+pip install -e .
+python3 -m unittest discover -s tests -v
+node --check client/stdio_proxy.mjs
+```
+
+## License
+
+[MIT](LICENSE)

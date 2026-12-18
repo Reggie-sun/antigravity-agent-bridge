@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "agent-bridge": {
+      "command": "node",
+      "args": [
+        "/path/to/antigravity-agent-bridge/client/stdio_proxy.mjs"
+      ],
+      "env": {
+        "BRIDGE_URL": "http://100.x.y.z:28765/mcp/REPLACE_WITH_YOUR_TOKEN"
+      },
+      "timeoutSeconds": 300
+    }
+  }
+}

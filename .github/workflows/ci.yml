@@ -1,0 +1,29 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install package
+        run: pip install -e .
+      - name: Run Python unit and HTTP MCP tests
+        run: python -m unittest discover -s tests -v
+      - name: Syntax check Node stdio proxy & shell installer
+        run: |
+          node --check client/stdio_proxy.mjs
+          bash -n scripts/install-linux.sh
