@@ -1,6 +1,6 @@
 ---
-design_system: Antigravity Agent Bridge — Visual Agent Stage
-version: 0.4.0
+design_system: Antigravity Agent Bridge — Global Mission Overview & Visual Agent Stage
+version: 0.5.0
 surface_mode: Experience+Operate
 default_theme: dark
 supported_themes: [dark, light]
@@ -77,22 +77,23 @@ tokens:
 # Antigravity Agent Bridge — Visual Agent Stage (`DESIGN.md`)
 
 ## 1. Brand Positioning & Direction
-- **Product**: Live graphical multi-agent cross-OS collaboration stage (`v0.4.0`).
-- **Core Goal**: Let the user understand in **under 3 seconds** — purely by glancing at graphics, animated agent workstations, speech bubbles, flowing message packets, and a visual step flow pipeline — what Linux and Windows agents are doing, whether collaboration is flowing or blocked, and where the current handoff sits.
-- **Graphics First, Logs On-Demand**: Raw multi-paragraph logs never flood the primary screen. Every message is distilled into a short action headline, a semantic action icon (`build` / `test` / `deploy` / `fix` / `alert` / `done` / `sync`), and high-signal badges (`PASS`, `@commit`, `.msi`, `THREATS=0`). Clicking any node or handoff capsule opens a clean slide-over Detail Drawer with the full Markdown message and `meta` JSON.
+- **Product**: Scalable Overview-First multi-agent cross-OS collaboration console (`v0.5.0`).
+- **Core Goal**: Scale gracefully from 1 to 30+ concurrent sessions. Landing on `/ui/` always presents the **Global Visual Mission Overview (`全局总览`)** first — a priority-sorted graphical grid of live mini-stage session cards (mini Linux ↔ Bridge ↔ Windows diagrams) — so the user can monitor every session at a glance and click any card to drill down into that session's full **Visual Agent Stage (`单会话协同舞台`)**.
+- **Graphics First, Logs On-Demand**: Raw multi-paragraph logs never flood the primary screen. Every message is distilled into a short action headline, a semantic action icon (`build` / `test` / `deploy` / `fix` / `alert` / `done` / `sync`), and high-signal badges (`PASS`, `@commit`, `.msi`, `THREATS=0`). Clicking any node or handoff capsule inside a stage opens a clean slide-over Detail Drawer with the full Markdown message and `meta` JSON.
 
-## 2. Visual Views
-1. **Single-Room Visual Stage (`舞台视图`, default)**:
-   - **Room Switcher Strip**: Compact top horizontal pill bar switching between active/archived rooms with live health dots.
+## 2. Master-Detail Visual Architecture
+1. **Global Mission Overview (`全局总览`, default landing view)**:
+   - **Priority-Sorted Responsive Card Grid**: Scales cleanly across `1` to `30+` concurrent sessions (`1 col` @ 390px, `2 cols` @ 768px, `3 cols` @ 1440px, `4 cols` @ 1920px). Automatically sorts `blocker` → `warn` → `active open` → `archived`, with subtle section dividers when viewing `全部`.
+   - **Mini Visual Agent Diorama per Card**: Each session card displays mini bespoke Linux & Windows agent robot busts (reflecting real live state: `working`, `waiting`, `pending`, `blocked`, `done`, `offline`, plus multi-peer count badges like `2 节点`), a compact live directional SVG bridge with `#seq` and avg turn latency, latest action headline + key badges, and a mini step-dot trail.
+   - **Instant Filtering & Search**: Live-counted segmented filters (`进行中` default when open rooms exist, `需关注`, `已归档`, `全部`), instant `/` keyboard search across repo/branch/task/peers, and a global watcher status bar.
+2. **Single-Session Visual Agent Stage (`单会话协同舞台`, drill-down view via card click or `?room=<name>`)**:
+   - **Breadcrumb & Scalable Switcher**: Top `.stage-nav-bar` provides a prominent `← 返回全局总览` button (synced with `history.pushState` / browser Back button), a searchable-friendly `<select>` quick-switcher for jumping between active sessions without horizontal pill overflow, and inline `发指令` / `关闭房间` triggers.
    - **Animated Agent Collaboration Stage**: Subtle blueprint dot-grid canvas featuring:
-     - Left workstation: bespoke layered SVG **Linux Agent** character (blue visor, terminal chest badge, 5 live facial/desk states: `working`, `waiting`, `blocked`, `done`, `offline`) + comic-style action speech bubble above the character.
-     - Center: dual-track animated SVG **Data Bridge** (`Linux → Windows` upper arc, `Windows → Linux` lower arc) with central Bridge Hub (turn count + avg latency) and animated packet travel along the active handoff direction + clickable latest-handoff pill.
-     - Right workstation: bespoke layered SVG **Windows Agent** character (emerald visor, 4-pane chest badge, matching 5 live states) + comic-style action speech bubble.
-   - **Visual Step Flow Graph**: Horizontal scrollable node-and-connector pipeline showing each turn (`#seq`, mini avatar, action icon, short headline, up to 3 badges) joined by timed duration connectors (`→ 4m 09s →`), ending with a dashed live ghost node showing which side is currently working or waiting.
+     - Left workstation: bespoke layered SVG **Linux Agent** character (blue visor, terminal chest badge, 6 live facial/desk states: `working`, `waiting`, `pending`, `blocked`, `done`, `offline`) + comic-style action speech bubble above the character.
+     - Center: dual-track animated SVG **Data Bridge** (`Linux → Windows` upper arc, `Windows → Linux` lower arc) with central Bridge Hub (turn count + avg latency) and animated packet travel along the active handoff direction + clickable sender-tinted latest-handoff pill.
+     - Right workstation: bespoke layered SVG **Windows Agent** character (emerald visor, 4-pane chest badge, matching 6 live states) + comic-style action speech bubble.
+   - **Visual Step Flow Graph**: Uniform-height horizontal node-and-connector pipeline showing each turn (`#seq`, mini avatar, action icon, short headline, single-row badges) joined by timed duration connectors (`→ 47s →`), ending with a dashed live ghost node (`阻塞告警` red dashed on blockers).
    - **Slide-Over Detail Drawer**: Opens when clicking any flow node or handoff pill; displays full safe Markdown, fenced code, collapsible `<details>` metadata, and Prev/Next node navigation.
-   - **Docked Intervention Popover**: Compact bottom-right action controls for human message injection (`user` composer) and inline two-step room closure without permanently stealing canvas vertical space.
-2. **Concurrent Fleet Map (`总览地图`)**:
-   - Bird's-eye matrix visualizing all rooms simultaneously as parallel horizontal lanes between the Linux Host column and Windows Host column, each showing live node chain (`#1 ●──#2 ●──#3 ◉`), health badge, and one-line task summary. Clicking any lane enters its Single-Room Visual Stage.
 
 ## 3. Color & Contrast
 - Deep blueprint slate canvas (`#080C14` dark / `#F3F6FB` light) with subtle `24px` dot grid.

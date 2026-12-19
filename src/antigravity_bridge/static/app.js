@@ -2,8 +2,9 @@
 
 (() => {
   const state = {
-    view: "stage", // "stage" | "fleet"
-    fleetFilter: "all",
+    view: "overview", // "overview" | "stage"
+    fleetFilter: "open", // "open" | "attention" | "closed" | "all"
+    userPinnedFilter: false,
     fleetSearch: "",
     overview: null,
     selectedRoom: null,
@@ -16,8 +17,9 @@
   };
 
   const el = {
-    tabStage: document.getElementById("tabStage"),
-    tabFleet: document.getElementById("tabFleet"),
+    brandHomeBtn: document.getElementById("brandHomeBtn"),
+    topbarCrumb: document.getElementById("topbarCrumb"),
+    topbarCrumbRoom: document.getElementById("topbarCrumbRoom"),
     sseStatus: document.getElementById("sseStatus"),
     sseStatusText: document.getElementById("sseStatusText"),
     offlineBanner: document.getElementById("offlineBanner"),
@@ -31,9 +33,23 @@
     themeToggleBtn: document.getElementById("themeToggleBtn"),
     themeIconSun: document.getElementById("themeIconSun"),
     themeIconMoon: document.getElementById("themeIconMoon"),
+    overviewView: document.getElementById("overviewView"),
+    overviewSub: document.getElementById("overviewSub"),
+    overviewEmpty: document.getElementById("overviewEmpty"),
+    overviewEmptyTitle: document.getElementById("overviewEmptyTitle"),
+    overviewEmptyDesc: document.getElementById("overviewEmptyDesc"),
+    overviewResetFilterBtn: document.getElementById("overviewResetFilterBtn"),
+    emptyGraphic: document.getElementById("emptyGraphic"),
+    missionSections: document.getElementById("missionSections"),
+    fleetGlobalWatchers: document.getElementById("fleetGlobalWatchers"),
+    fleetSearch: document.getElementById("fleetSearch"),
+    countOpen: document.getElementById("countOpen"),
+    countAttention: document.getElementById("countAttention"),
+    countClosed: document.getElementById("countClosed"),
+    countAll: document.getElementById("countAll"),
     stageView: document.getElementById("stageView"),
-    fleetView: document.getElementById("fleetView"),
-    roomPills: document.getElementById("roomPills"),
+    backToOverviewBtn: document.getElementById("backToOverviewBtn"),
+    quickRoomSelect: document.getElementById("quickRoomSelect"),
     openComposerBtn: document.getElementById("openComposerBtn"),
     toggleCloseBtn: document.getElementById("toggleCloseBtn"),
     closeConfirmBar: document.getElementById("closeConfirmBar"),
@@ -47,8 +63,6 @@
     composerSendBtn: document.getElementById("composerSendBtn"),
     cancelComposerBtn: document.getElementById("cancelComposerBtn"),
     composerFeedback: document.getElementById("composerFeedback"),
-    emptyStage: document.getElementById("emptyStage"),
-    emptyGraphic: document.getElementById("emptyGraphic"),
     stageContent: document.getElementById("stageContent"),
     stageRoomTitle: document.getElementById("stageRoomTitle"),
     stageHealthBadge: document.getElementById("stageHealthBadge"),
@@ -74,9 +88,6 @@
     flowSummaryHint: document.getElementById("flowSummaryHint"),
     flowScroll: document.getElementById("flowScroll"),
     flowTrack: document.getElementById("flowTrack"),
-    fleetGlobalWatchers: document.getElementById("fleetGlobalWatchers"),
-    fleetSearch: document.getElementById("fleetSearch"),
-    fleetLanes: document.getElementById("fleetLanes"),
     drawerBackdrop: document.getElementById("drawerBackdrop"),
     detailDrawer: document.getElementById("detailDrawer"),
     drawerRoleChip: document.getElementById("drawerRoleChip"),
@@ -88,6 +99,25 @@
     drawerSubmeta: document.getElementById("drawerSubmeta"),
     drawerBody: document.getElementById("drawerBody"),
   };
+
+  function syncUrlRoom(roomName, mode = "push") {
+    try {
+      const url = new URL(window.location.href);
+      if (roomName) {
+        url.searchParams.set("room", roomName);
+      } else {
+        url.searchParams.delete("room");
+      }
+      url.searchParams.delete("view");
+      if (mode === "replace") {
+        window.history.replaceState({ room: roomName || null }, "", url.toString());
+      } else if (mode === "push") {
+        window.history.pushState({ room: roomName || null }, "", url.toString());
+      }
+    } catch {
+      // ignore history errors
+    }
+  }
 
   function initThemeAndView() {
     const params = new URLSearchParams(window.location.search);
@@ -105,10 +135,22 @@
             : "dark";
     applyTheme(theme, false);
 
-    const paramView = params.get("view");
-    if (paramView === "fleet") {
-      setView("fleet");
+    const paramFilter = params.get("filter");
+    if (paramFilter && ["open", "attention", "closed", "all"].includes(paramFilter)) {
+      state.fleetFilter = paramFilter;
+      state.userPinnedFilter = true;
+      updateFilterTabUI();
     }
+
+    const paramRoom = params.get("room");
+    if (paramRoom) {
+      state.view = "stage";
+      state.selectedRoom = paramRoom;
+    } else {
+      state.view = "overview";
+      state.selectedRoom = null;
+    }
+    applyViewVisibility();
   }
 
   function applyTheme(theme, persist = true) {
@@ -124,15 +166,43 @@
     el.themeIconMoon.toggleAttribute("hidden", theme === "dark");
   }
 
-  function setView(viewName) {
-    state.view = viewName === "fleet" ? "fleet" : "stage";
-    el.tabStage.setAttribute("aria-pressed", String(state.view === "stage"));
-    el.tabFleet.setAttribute("aria-pressed", String(state.view === "fleet"));
-    el.stageView.hidden = state.view !== "stage";
-    el.fleetView.hidden = state.view !== "fleet";
-    if (state.view === "fleet") {
-      renderFleetMap();
+  function updateFilterTabUI() {
+    document.querySelectorAll(".seg-btn").forEach((b) => {
+      b.setAttribute("aria-selected", String(b.dataset.filter === state.fleetFilter));
+    });
+  }
+
+  function applyViewVisibility() {
+    const isStage = state.view === "stage";
+    el.overviewView.hidden = isStage;
+    el.stageView.hidden = !isStage;
+    el.topbarCrumb.hidden = !isStage || !state.selectedRoom;
+    if (isStage && state.selectedRoom) {
+      el.topbarCrumbRoom.textContent = state.selectedRoom;
     }
+  }
+
+  function returnToOverview(historyMode = "push") {
+    state.view = "overview";
+    state.drawerSeq = null;
+    el.detailDrawer.hidden = true;
+    el.drawerBackdrop.hidden = true;
+    el.composerBar.hidden = true;
+    el.closeConfirmBar.hidden = true;
+    applyViewVisibility();
+    if (historyMode !== "none") syncUrlRoom(null, historyMode);
+    renderOverview();
+    window.scrollTo({ top: 0, behavior: "instant" });
+  }
+
+  async function enterRoomStage(roomName, historyMode = "push") {
+    if (!roomName) return;
+    state.view = "stage";
+    state.selectedRoom = roomName;
+    applyViewVisibility();
+    if (historyMode !== "none") syncUrlRoom(roomName, historyMode);
+    window.scrollTo({ top: 0, behavior: "instant" });
+    await selectRoom(roomName);
   }
 
   function escapeHtml(raw) {
@@ -572,50 +642,69 @@
     el.metricMessages.textContent = String(ov.total_messages ?? 0);
   }
 
-  function renderRoomPills() {
-    const rooms = state.overview?.rooms || [];
-    if (!rooms.length) {
-      el.roomPills.innerHTML = "";
-      return;
+  function sortRoomsByPriority(rooms) {
+    const rank = (r) => {
+      if (r.status === "closed") return 3;
+      const sev = r.health?.severity;
+      if (sev === "danger") return 0;
+      if (sev === "warn") return 1;
+      return 2;
+    };
+    return [...rooms].sort((a, b) => {
+      const dr = rank(a) - rank(b);
+      if (dr !== 0) return dr;
+      const ta = String(a.last_message_at || a.updated_at || "");
+      const tb = String(b.last_message_at || b.updated_at || "");
+      return tb.localeCompare(ta);
+    });
+  }
+
+  function renderQuickRoomSelect() {
+    const rooms = sortRoomsByPriority(state.overview?.rooms || []);
+    const sel = el.quickRoomSelect;
+    if (!sel) return;
+    const openRooms = rooms.filter((r) => r.status === "open");
+    const closedRooms = rooms.filter((r) => r.status !== "open");
+
+    const buildOpts = (list, groupLabel) => {
+      if (!list.length) return null;
+      const grp = document.createElement("optgroup");
+      grp.label = groupLabel;
+      for (const r of list) {
+        const opt = document.createElement("option");
+        opt.value = r.room;
+        const badge = r.health?.label ? `[${r.health.label}] ` : "";
+        opt.textContent = `${badge}${r.room} (#${Number(r.latest_seq || 0)})`;
+        if (r.room === state.selectedRoom) opt.selected = true;
+        grp.appendChild(opt);
+      }
+      return grp;
+    };
+
+    sel.innerHTML = "";
+    const gOpen = buildOpts(openRooms, `进行中 (${openRooms.length})`);
+    const gClosed = buildOpts(closedRooms, `已归档 (${closedRooms.length})`);
+    if (gOpen) sel.appendChild(gOpen);
+    if (gClosed) sel.appendChild(gClosed);
+    if (state.selectedRoom) {
+      sel.value = state.selectedRoom;
     }
-    const frag = document.createDocumentFragment();
-    for (const r of rooms) {
-      const btn = document.createElement("button");
-      btn.type = "button";
-      btn.className = "room-pill";
-      btn.setAttribute("role", "tab");
-      btn.setAttribute("aria-selected", String(r.room === state.selectedRoom));
-      const shortName = r.room.includes(":") ? r.room.split(":").slice(1).join(":") : r.room;
-      const sev = r.health?.severity || "muted";
-      btn.title = `${r.room} (${r.health?.label || r.status})`;
-      btn.innerHTML = `
-        <span class="room-pill-dot" data-severity="${escapeHtml(sev)}" aria-hidden="true"></span>
-        <span>${escapeHtml(shortName)}</span>
-        <span class="room-pill-seq">#${Number(r.latest_seq || 0)}</span>
-      `;
-      btn.addEventListener("click", () => selectRoom(r.room));
-      frag.appendChild(btn);
-    }
-    el.roomPills.innerHTML = "";
-    el.roomPills.appendChild(frag);
   }
 
   function renderSingleRoomStage() {
     const d = state.roomDetail;
     if (!d) {
-      el.emptyStage.hidden = false;
       el.stageContent.hidden = true;
       el.toggleCloseBtn.hidden = true;
-      el.emptyGraphic.innerHTML = renderAgentCharacterSvg("linux", "waiting");
       return;
     }
 
-    el.emptyStage.hidden = true;
     el.stageContent.hidden = false;
     el.toggleCloseBtn.hidden = d.room_status === "closed";
     if (d.room_status === "closed") el.closeConfirmBar.hidden = true;
 
     el.stageRoomTitle.textContent = d.room;
+    el.topbarCrumbRoom.textContent = d.room;
     const health = d.health || { severity: "ok", label: d.room_status, detail: "" };
     el.stageHealthBadge.textContent = health.label;
     el.stageHealthBadge.setAttribute("data-severity", health.severity);
@@ -761,84 +850,361 @@
     }
   }
 
-  function renderFleetMap() {
+  function resolveCardAgentState(osKey, room) {
+    const roleKey = osKey === "windows" ? "win" : "linux";
+    const peers = (room.peers || []).filter((p) => p.os === osKey);
+    const peer = peers.find((p) => p.live_waiting) || peers[0] || null;
+    const lastRole = room.last_sender ? inferRole(room.last_sender) : null;
+    const joined = peers.length > 0;
+    const peerLabel = !joined
+      ? osKey === "windows"
+        ? "Windows"
+        : "Linux"
+      : peers.length > 1
+        ? `${osKey === "windows" ? "win" : "linux"} · ${peers.length} 节点`
+        : peer.peer;
+
+    if (room.status === "closed") {
+      return {
+        joined,
+        charState: joined ? "done" : "offline",
+        peerLabel,
+        stateText: joined ? "已收口" : "未参与",
+      };
+    }
+
+    if (room.last_kind === "blocker" && lastRole === roleKey) {
+      return {
+        joined: true,
+        charState: "blocked",
+        peerLabel,
+        stateText: "阻塞告警",
+      };
+    }
+
+    if (peer && peer.live_waiting) {
+      return {
+        joined: true,
+        charState: "waiting",
+        peerLabel,
+        stateText: `守望 · ${formatRelativeSec(peer.idle_sec)}`,
+      };
+    }
+
+    const otherSentLatest = lastRole && lastRole !== roleKey && room.last_kind !== "done";
+
+    if (peer && (peer.idle_sec === null || peer.idle_sec <= 600)) {
+      return {
+        joined: true,
+        charState: "working",
+        peerLabel,
+        stateText: `执行中 · ${formatRelativeSec(peer.idle_sec)}`,
+      };
+    }
+
+    if (otherSentLatest) {
+      return {
+        joined,
+        charState: joined ? "working" : "pending",
+        peerLabel,
+        stateText: joined ? `上次 ${formatRelativeSec(peer.idle_sec)}` : "待响应",
+      };
+    }
+
+    if (joined) {
+      return {
+        joined: true,
+        charState: "offline",
+        peerLabel,
+        stateText: `休眠 · ${formatRelativeSec(peer.idle_sec)}`,
+      };
+    }
+
+    return {
+      joined: false,
+      charState: "offline",
+      peerLabel,
+      stateText: "未加入",
+    };
+  }
+
+  function renderMiniAgentSvg(osKey, charState) {
+    const isLinux = osKey === "linux";
+    const accent = isLinux ? "var(--linux-fg)" : "var(--win-fg)";
+    const tintBg = isLinux ? "var(--linux-bg)" : "var(--win-bg)";
+    const stroke =
+      charState === "blocked"
+        ? "var(--danger-fg)"
+        : charState === "pending"
+          ? "var(--warn-fg)"
+          : charState === "done"
+            ? "var(--ok-fg)"
+            : charState === "working" || charState === "waiting"
+              ? accent
+              : "var(--fg-muted)";
+
+    let eyes = `<path d="M18 22h5M27 22h5" stroke="var(--fg-muted)" stroke-width="1.8" stroke-linecap="round" />`;
+    if (charState === "working") {
+      eyes = `<rect x="18" y="19.5" width="4.5" height="4.5" rx="1.6" fill="${accent}" /><rect x="27.5" y="19.5" width="4.5" height="4.5" rx="1.6" fill="${accent}" />`;
+    } else if (charState === "waiting") {
+      eyes = `<circle cx="20.2" cy="21.8" r="2.2" fill="${accent}" /><circle cx="29.8" cy="21.8" r="2.2" fill="${accent}" />`;
+    } else if (charState === "pending") {
+      eyes = `<circle cx="20.2" cy="21.8" r="2" fill="var(--warn-fg)" /><circle cx="29.8" cy="21.8" r="2" fill="var(--warn-fg)" />`;
+    } else if (charState === "done") {
+      eyes = `<path d="M18 22.5q2.2-2.6 4.4 0M27.6 22.5q2.2-2.6 4.4 0" stroke="var(--ok-fg)" stroke-width="1.8" stroke-linecap="round" fill="none" />`;
+    } else if (charState === "blocked") {
+      eyes = `<path d="M18.5 19.8l3.8 3.8m0-3.8l-3.8 3.8M27.7 19.8l3.8 3.8m0-3.8l-3.8 3.8" stroke="var(--danger-fg)" stroke-width="1.7" stroke-linecap="round" />`;
+    }
+
+    let cue = "";
+    if (charState === "waiting") {
+      cue = `<path d="M19 6.5a8.5 8.5 0 0 1 12 0" stroke="${accent}" stroke-width="1.4" stroke-linecap="round" fill="none" />`;
+    } else if (charState === "blocked") {
+      cue = `<polygon points="43,4 48.5,13 37.5,13" fill="var(--danger-bg)" stroke="var(--danger-fg)" stroke-width="1.3" /><path d="M43 7.2v2.8" stroke="var(--danger-fg)" stroke-width="1.4" stroke-linecap="round" />`;
+    } else if (charState === "done") {
+      cue = `<circle cx="43" cy="9" r="5" fill="var(--ok-bg)" stroke="var(--ok-fg)" stroke-width="1.3" /><path d="M40.7 9.1l1.6 1.6 2.9-3.2" stroke="var(--ok-fg)" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" fill="none" />`;
+    }
+
+    const chest = isLinux
+      ? `<path d="M22 36l2.5 2-2.5 2M26 40h3.5" stroke="${accent}" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" fill="none" />`
+      : `<g fill="${accent}"><rect x="21.5" y="35.5" width="3" height="2.4" rx="0.5"/><rect x="25.5" y="35.5" width="3" height="2.4" rx="0.5"/><rect x="21.5" y="38.8" width="3" height="2.4" rx="0.5"/><rect x="25.5" y="38.8" width="3" height="2.4" rx="0.5"/></g>`;
+
+    return `
+      <svg viewBox="0 0 50 44" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+        ${cue}
+        <line x1="25" y1="8" x2="25" y2="12" stroke="var(--border-strong)" stroke-width="1.6" stroke-linecap="round" />
+        <circle cx="25" cy="7.2" r="2" fill="${stroke}" />
+        <rect x="11" y="12" width="28" height="20" rx="7.5" fill="var(--bg-elevated)" stroke="${stroke}" stroke-width="1.5" />
+        <rect x="14.5" y="15.5" width="21" height="13" rx="4.5" fill="var(--bg-code)" stroke="var(--border-subtle)" stroke-width="1" />
+        ${eyes}
+        <path d="M15 35c0-1.6 1.3-2.8 2.8-2.8h14.4c1.5 0 2.8 1.2 2.8 2.8V42H15v-7z" fill="${tintBg}" stroke="${stroke}" stroke-width="1.3" />
+        ${chest}
+      </svg>
+    `;
+  }
+
+  function renderMiniBridgeSvg(room) {
+    const lastRole = room.last_sender ? inferRole(room.last_sender) : null;
+    const isLive = room.status === "open";
+    const sev = room.health?.severity || "muted";
+    const toRight = lastRole === "linux";
+    const toLeft = lastRole === "win";
+    const topStroke = toRight ? "var(--linux-fg)" : "var(--border-strong)";
+    const botStroke = toLeft ? "var(--win-fg)" : "var(--border-strong)";
+    const hubStroke =
+      sev === "danger"
+        ? "var(--danger-fg)"
+        : sev === "warn"
+          ? "var(--warn-fg)"
+          : isLive
+            ? "var(--accent-primary)"
+            : "var(--border-strong)";
+
+    const topActive = toRight && isLive;
+    const botActive = toLeft && isLive;
+
+    return `
+      <svg viewBox="0 0 88 42" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+        <path d="M6 12 Q44 3 82 12" stroke="${topStroke}" stroke-width="${topActive ? "2" : "1.2"}" stroke-dasharray="${topActive ? "4 3" : "none"}" opacity="${topActive ? "0.95" : "0.42"}" />
+        <path d="M77 9l5 3-5 3" stroke="${topStroke}" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" opacity="${topActive ? "0.95" : "0.4"}" />
+        <path d="M82 30 Q44 39 6 30" stroke="${botStroke}" stroke-width="${botActive ? "2" : "1.2"}" stroke-dasharray="${botActive ? "4 3" : "none"}" opacity="${botActive ? "0.95" : "0.42"}" />
+        <path d="M11 27l-5 3 5 3" stroke="${botStroke}" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" opacity="${botActive ? "0.95" : "0.4"}" />
+        <circle cx="44" cy="21" r="12" fill="var(--bg-surface)" stroke="${hubStroke}" stroke-width="1.6" />
+        <text x="44" y="24.5" text-anchor="middle" fill="var(--fg-primary)" font-family="var(--font-mono)" font-size="9.5" font-weight="700">#${Number(room.latest_seq || 0)}</text>
+      </svg>
+    `;
+  }
+
+  function createMissionCard(r) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "mission-card";
+    const health = r.health || { severity: "muted", label: r.status };
+    btn.setAttribute("data-severity", health.severity || "muted");
+    btn.setAttribute("data-status", r.status || "open");
+    btn.setAttribute("aria-label", `进入会话 ${r.room} 的协同舞台`);
+
+    const hasColon = r.room.includes(":");
+    const repoPart = r.repo || (hasColon ? r.room.split(":")[0] : "bridge-room");
+    const branchPart = hasColon ? r.room.split(":").slice(1).join(":") : r.room;
+    const lAgent = resolveCardAgentState("linux", r);
+    const wAgent = resolveCardAgentState("windows", r);
+    const lastSummary = r.last_summary || { action: "sync", headline: r.task || "等待首条消息", badges: [] };
+    const act = actionMeta(lastSummary.action || "sync");
+    const steps = r.recent_steps || [];
+    const avgLabel =
+      r.avg_turn_sec !== null && r.avg_turn_sec !== undefined
+        ? `均 ${formatDuration(r.avg_turn_sec)}`
+        : r.status === "closed"
+          ? "已归档"
+          : "实时";
+
+    const stepPipsHtml = steps
+      .slice(-5)
+      .map((s) => {
+        const role = inferRole(s.sender);
+        return `<span class="step-pip" data-role="${escapeHtml(role)}" data-action="${escapeHtml(s.action || "sync")}" title="#${s.seq} ${escapeHtml(s.sender)}"></span>`;
+      })
+      .join("");
+
+    btn.innerHTML = `
+      <div class="card-head">
+        <div class="card-title-col">
+          <span class="card-repo-tag">${escapeHtml(repoPart)}</span>
+          <span class="card-branch-title">${escapeHtml(branchPart)}</span>
+          <span class="card-task-desc">${escapeHtml(r.task || r.summary || "跨机协同任务")}</span>
+        </div>
+        <div class="card-head-right">
+          <span class="health-badge" data-severity="${escapeHtml(health.severity)}">${escapeHtml(health.label)}</span>
+          <span class="card-age">${escapeHtml(formatRelativeSec(ageFromIso(r.last_message_at || r.updated_at)))}</span>
+        </div>
+      </div>
+
+      <div class="card-diorama">
+        <div class="mini-agent" data-os="linux" data-joined="${lAgent.joined}" data-state="${escapeHtml(lAgent.charState)}">
+          <div class="card-mini-avatar">${renderMiniAgentSvg("linux", lAgent.charState)}</div>
+          <span class="mini-peer-name">${escapeHtml(lAgent.peerLabel)}</span>
+          <span class="mini-agent-state">${escapeHtml(lAgent.stateText)}</span>
+        </div>
+
+        <div class="mini-bridge">
+          ${renderMiniBridgeSvg(r)}
+          <span class="mini-bridge-meta">${escapeHtml(avgLabel)}</span>
+        </div>
+
+        <div class="mini-agent" data-os="win" data-joined="${wAgent.joined}" data-state="${escapeHtml(wAgent.charState)}">
+          <div class="card-mini-avatar">${renderMiniAgentSvg("win", wAgent.charState)}</div>
+          <span class="mini-peer-name">${escapeHtml(wAgent.peerLabel)}</span>
+          <span class="mini-agent-state">${escapeHtml(wAgent.stateText)}</span>
+        </div>
+      </div>
+
+      <div class="card-footer">
+        <div class="card-latest-line">
+          <span class="card-action-icon" data-action="${escapeHtml(lastSummary.action || "sync")}" aria-hidden="true">${act.svg}</span>
+          <span class="card-latest-text">${escapeHtml(lastSummary.headline || "")}</span>
+        </div>
+        <div class="card-bottom-row">
+          <div class="card-badges">${renderBadgesHtml(lastSummary.badges, 2)}</div>
+          <div class="card-bottom-right">
+            <span class="card-step-dots" aria-hidden="true">${stepPipsHtml}</span>
+            <span class="card-enter-cue">进入舞台 →</span>
+          </div>
+        </div>
+      </div>
+    `;
+
+    btn.addEventListener("click", () => enterRoomStage(r.room, "push"));
+    return btn;
+  }
+
+  function renderOverview() {
     const ov = state.overview;
     if (!ov) return;
+
+    const allRooms = sortRoomsByPriority(ov.rooms || []);
+    const openRooms = allRooms.filter((r) => r.status === "open");
+    const attentionRooms = openRooms.filter((r) => r.health?.severity === "danger" || r.health?.severity === "warn");
+    const closedRooms = allRooms.filter((r) => r.status !== "open");
+
+    // Smart default: if user hasn't manually pinned a filter and there are 0 open rooms, show all so history is visible
+    if (!state.userPinnedFilter && state.fleetFilter === "open" && openRooms.length === 0 && allRooms.length > 0) {
+      state.fleetFilter = "all";
+      updateFilterTabUI();
+    }
+
+    el.countOpen.textContent = String(openRooms.length);
+    el.countAttention.textContent = String(attentionRooms.length);
+    el.countClosed.textContent = String(closedRooms.length);
+    el.countAll.textContent = String(allRooms.length);
+
+    const attnBtn = document.querySelector('.seg-btn[data-filter="attention"]');
+    if (attnBtn) attnBtn.setAttribute("data-has-alert", String(attentionRooms.length > 0));
+
     const gw = Array.isArray(ov.global_watchers) ? ov.global_watchers : [];
     el.fleetGlobalWatchers.textContent = gw.length ? `全局值班：${gw.join(", ")}` : "全局值班：无";
     el.fleetGlobalWatchers.setAttribute("data-active", String(gw.length > 0));
 
+    const subParts = [`共 ${allRooms.length} 个会话`];
+    if (openRooms.length) subParts.push(`${openRooms.length} 个进行中`);
+    if (attentionRooms.length) subParts.push(`${attentionRooms.length} 个需关注`);
+    if (closedRooms.length) subParts.push(`${closedRooms.length} 个已归档`);
+    subParts.push("点击任意卡片钻取进入单会话实时舞台");
+    el.overviewSub.textContent = subParts.join(" · ");
+
     const q = state.fleetSearch.trim().toLowerCase();
-    const rooms = (ov.rooms || []).filter((r) => {
-      if (state.fleetFilter !== "all" && r.status !== state.fleetFilter) return false;
+    const filtered = allRooms.filter((r) => {
+      if (state.fleetFilter === "open" && r.status !== "open") return false;
+      if (
+        state.fleetFilter === "attention" &&
+        !(r.status === "open" && (r.health?.severity === "danger" || r.health?.severity === "warn"))
+      ) {
+        return false;
+      }
+      if (state.fleetFilter === "closed" && r.status !== "closed") return false;
       if (!q) return true;
+      const peerNames = (r.peers || []).map((p) => p.peer).join(" ").toLowerCase();
       return (
         r.room.toLowerCase().includes(q) ||
+        String(r.repo || "").toLowerCase().includes(q) ||
+        String(r.branch || "").toLowerCase().includes(q) ||
         String(r.task || "").toLowerCase().includes(q) ||
-        String(r.last_summary?.headline || "").toLowerCase().includes(q)
+        String(r.last_summary?.headline || "").toLowerCase().includes(q) ||
+        peerNames.includes(q)
       );
     });
 
-    if (!rooms.length) {
-      el.fleetLanes.innerHTML = `<div class="empty-stage"><h2>暂无匹配的并发房间</h2><p>调整筛选条件或等待 Agent 开启新的跨机任务房间。</p></div>`;
+    if (!filtered.length) {
+      el.missionSections.innerHTML = "";
+      el.overviewEmpty.hidden = false;
+      el.emptyGraphic.innerHTML = renderAgentCharacterSvg("linux", "waiting");
+      if (allRooms.length > 0) {
+        el.overviewEmptyTitle.textContent = "当前筛选条件下没有会话";
+        el.overviewEmptyDesc.textContent = `总计存在 ${allRooms.length} 个会话（进行中 ${openRooms.length} / 已归档 ${closedRooms.length}），可清空搜索或切换到「全部」。`;
+        el.overviewResetFilterBtn.hidden = false;
+      } else {
+        el.overviewEmptyTitle.textContent = "等待跨机 Agent 加入桥梁";
+        el.overviewEmptyDesc.textContent = "当 Linux 或 Windows 上的 Antigravity 会话通过 agent-bridge 发起协作时，实时会话卡片会自动出现在这里。";
+        el.overviewResetFilterBtn.hidden = true;
+      }
       return;
     }
 
+    el.overviewEmpty.hidden = true;
     const frag = document.createDocumentFragment();
-    for (const r of rooms) {
-      const btn = document.createElement("button");
-      btn.type = "button";
-      btn.className = "fleet-lane";
-      const peers = r.peers || [];
-      const lPeer = peers.find((p) => p.os === "linux");
-      const wPeer = peers.find((p) => p.os === "windows");
-      const lStatus = lPeer
-        ? lPeer.live_waiting
-          ? `守望 · ${formatRelativeSec(lPeer.idle_sec)}`
-          : `${lPeer.state} · ${formatRelativeSec(lPeer.idle_sec)}`
-        : "未加入";
-      const wStatus = wPeer
-        ? wPeer.live_waiting
-          ? `守望 · ${formatRelativeSec(wPeer.idle_sec)}`
-          : `${wPeer.state} · ${formatRelativeSec(wPeer.idle_sec)}`
-        : "未加入";
+    const appendSection = (title, items) => {
+      const sec = document.createElement("div");
+      sec.className = "mission-section";
+      if (title) {
+        const head = document.createElement("div");
+        head.className = "mission-section-head";
+        head.innerHTML = `<h2 class="mission-section-title">${escapeHtml(title)}</h2><span class="mission-section-count">${items.length} 个会话</span>`;
+        sec.appendChild(head);
+      }
+      const grid = document.createElement("div");
+      grid.className = "mission-grid";
+      for (const r of items) {
+        grid.appendChild(createMissionCard(r));
+      }
+      sec.appendChild(grid);
+      frag.appendChild(sec);
+    };
 
-      const steps = r.recent_steps || [];
-      const chainHtml = steps
-        .map((s, idx) => {
-          const role = inferRole(s.sender);
-          const act = actionMeta(s.action);
-          return `${idx > 0 ? '<span class="chain-line" aria-hidden="true"></span>' : ""}<span class="chain-dot" data-role="${escapeHtml(role)}">#${s.seq} ${act.label}</span>`;
-        })
-        .join("");
-
-      const health = r.health || { severity: "muted", label: r.status };
-      btn.innerHTML = `
-        <div class="lane-peer" data-joined="${Boolean(lPeer)}">
-          <span class="os-chip" data-role="linux">Linux</span>
-          <span class="lane-peer-status" data-live="${Boolean(lPeer?.live_waiting)}">${escapeHtml(lStatus)}</span>
-        </div>
-        <div class="lane-middle">
-          <div class="lane-head">
-            <span class="lane-room-name">${escapeHtml(r.room)}</span>
-            <span class="health-badge" data-severity="${escapeHtml(health.severity)}">${escapeHtml(health.label)}</span>
-          </div>
-          <div class="lane-chain">${chainHtml || '<span class="chain-dot">暂无步骤</span>'}</div>
-          <div class="lane-last">${escapeHtml(r.last_summary?.headline || r.task || "")}</div>
-        </div>
-        <div class="lane-peer right" data-joined="${Boolean(wPeer)}">
-          <span class="os-chip" data-role="win">Windows</span>
-          <span class="lane-peer-status" data-live="${Boolean(wPeer?.live_waiting)}">${escapeHtml(wStatus)}</span>
-        </div>
-      `;
-      btn.addEventListener("click", () => {
-        setView("stage");
-        selectRoom(r.room);
-      });
-      frag.appendChild(btn);
+    if (state.fleetFilter === "all") {
+      const fOpen = filtered.filter((r) => r.status === "open");
+      const fClosed = filtered.filter((r) => r.status !== "open");
+      if (fOpen.length && fClosed.length) {
+        appendSection("进行中会话", fOpen);
+        appendSection("已归档会话", fClosed);
+      } else {
+        appendSection("", filtered);
+      }
+    } else {
+      appendSection("", filtered);
     }
-    el.fleetLanes.innerHTML = "";
-    el.fleetLanes.appendChild(frag);
+
+    el.missionSections.innerHTML = "";
+    el.missionSections.appendChild(frag);
   }
 
   function openDrawer(seq) {
@@ -909,7 +1275,8 @@
       el.drawerBackdrop.hidden = true;
       el.closeConfirmBar.hidden = true;
     }
-    renderRoomPills();
+    renderQuickRoomSelect();
+    applyViewVisibility();
     try {
       state.roomDetail = await apiJson(`/api/room?name=${encodeURIComponent(roomName)}&limit=200`);
       renderSingleRoomStage();
@@ -922,21 +1289,15 @@
     try {
       const ov = await apiJson("/api/overview?status=all");
       state.overview = ov;
-      if (!state.selectedRoom && ov.rooms && ov.rooms.length) {
-        const firstOpen = ov.rooms.find((r) => r.status === "open") || ov.rooms[0];
-        state.selectedRoom = firstOpen.room;
-      }
       renderTopMetrics();
-      renderRoomPills();
-      if (state.selectedRoom) {
+      renderOverview();
+      renderQuickRoomSelect();
+      if (state.view === "stage" && state.selectedRoom) {
         state.roomDetail = await apiJson(
           `/api/room?name=${encodeURIComponent(state.selectedRoom)}&limit=200`
         );
-      } else {
-        state.roomDetail = null;
+        renderSingleRoomStage();
       }
-      renderSingleRoomStage();
-      if (state.view === "fleet") renderFleetMap();
     } catch {
       setSseState("offline", "连接失败");
     }
@@ -1041,8 +1402,26 @@
   }
 
   function bindEvents() {
-    el.tabStage.addEventListener("click", () => setView("stage"));
-    el.tabFleet.addEventListener("click", () => setView("fleet"));
+    el.brandHomeBtn.addEventListener("click", () => {
+      if (state.view !== "overview") returnToOverview("push");
+      else window.scrollTo({ top: 0, behavior: "smooth" });
+    });
+    el.backToOverviewBtn.addEventListener("click", () => returnToOverview("push"));
+    el.quickRoomSelect.addEventListener("change", () => {
+      const nextRoom = el.quickRoomSelect.value;
+      if (nextRoom && nextRoom !== state.selectedRoom) {
+        enterRoomStage(nextRoom, "replace");
+      }
+    });
+    el.overviewResetFilterBtn.addEventListener("click", () => {
+      state.fleetFilter = "all";
+      state.userPinnedFilter = true;
+      state.fleetSearch = "";
+      el.fleetSearch.value = "";
+      updateFilterTabUI();
+      renderOverview();
+    });
+
     el.refreshBtn.addEventListener("click", () => fetchAll());
     el.retryConnectBtn.addEventListener("click", () => { connectSse(); fetchAll(); });
     el.themeToggleBtn.addEventListener("click", () => {
@@ -1076,14 +1455,25 @@
     document.querySelectorAll(".seg-btn").forEach((btn) => {
       btn.addEventListener("click", () => {
         state.fleetFilter = btn.dataset.filter || "all";
-        document.querySelectorAll(".seg-btn").forEach((b) => b.setAttribute("aria-selected", String(b === btn)));
-        renderFleetMap();
+        state.userPinnedFilter = true;
+        updateFilterTabUI();
+        renderOverview();
       });
     });
 
     el.fleetSearch.addEventListener("input", () => {
       state.fleetSearch = el.fleetSearch.value;
-      renderFleetMap();
+      renderOverview();
+    });
+
+    window.addEventListener("popstate", () => {
+      const params = new URLSearchParams(window.location.search);
+      const room = params.get("room");
+      if (room) {
+        enterRoomStage(room, "none");
+      } else {
+        returnToOverview("none");
+      }
     });
 
     document.addEventListener("keydown", (ev) => {
@@ -1093,7 +1483,7 @@
         else if (!el.closeConfirmBar.hidden) el.closeConfirmBar.hidden = true;
       } else if (
         ev.key === "/" &&
-        state.view === "fleet" &&
+        state.view === "overview" &&
         document.activeElement?.tagName !== "INPUT"
       ) {
         ev.preventDefault();

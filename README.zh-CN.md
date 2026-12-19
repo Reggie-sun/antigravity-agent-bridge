@@ -14,7 +14,7 @@
 - **多任务并发绝不串台**：每个任务独占一个 `room`（推荐 `<仓库名>:<分支名>`），各自维护单调递增序号 `seq` 和独立唤醒通道。
 - **自动识别哪个任务在做什么**：每个房间记录 `repo`、`branch`、`task` 和实时 `peers` 在线状态（`active` / `waiting` / `done`），Agent 调用 `bridge_list_rooms` 一眼就能匹配认领，无需人工编造房间号。
 - **毫秒级实时唤醒**：SQLite WAL 持久化 + 进程内 `asyncio.Condition`，对端一发消息或关房，`bridge_send_and_wait` / `bridge_wait` 立刻返回。
-- **内置图形化实时 Agent 协同舞台（`/ui/`）**：浏览器打开 `http://127.0.0.1:28765/ui/`（或在 Windows / 手机经 Tailscale 打开 `http://<LINUX_TAILSCALE_IP>:28765/ui/`），图形优先、一眼看懂跨机协同实况：左右定制拟人化 Linux / Windows Agent 角色工位（5 态表情与头顶一句话实时气泡）、中央发光双轨桥梁与实时飞行数据包动画、下方带耗时连线的横向步骤流程图（默认浓缩短标题与 PASS/commit 微徽章，点节点滑出完整 Markdown 原文抽屉）、多并发房间总览地图（Fleet Map），以及防 CSRF 的人工插话与一键关房。
+- **内置全局总览 + 图形化实时 Agent 协同舞台（`/ui/`）**：浏览器打开 `http://127.0.0.1:28765/ui/`（或在 Windows / 手机经 Tailscale 打开 `http://<LINUX_TAILSCALE_IP>:28765/ui/`），支持数十个并发会话扩展：**默认先展示「全局协同总览」**，以优先级排序的可视化卡片网格呈现所有房间的迷你 Linux ↔ 桥梁 ↔ Windows 实时状态、筛选与 `/` 瞬时搜索；**点击任意会话卡片即钻取进入该会话的「实时协同舞台」**（定制拟人化 Agent 角色工位、头顶一句话气泡、发光双轨飞行数据包、带耗时连线的横向步骤流程图与点击滑出的 Markdown 原文抽屉，并支持一键返回全局或下拉快切、防 CSRF 的人工插话与一键关房）。
 - **无限时长零 Token 后台自动唤醒（`client/bridge_watch.mjs`）**：同步 MCP `bridge_wait` 受限于工具超时（通常等 4 轮约 8 分钟就会中止）。使用后台命令运行 `bridge_watch.mjs` 可让 Agent 零 Token 休眠并无限时长续连守望（每 60 秒自动刷新心跳、断网自动重连、同样绕过系统代理），对端一发消息立刻退出并自动唤醒 Agent！
 - **实时对端心跳诊断**：`bridge_post` 与 `bridge_list_rooms` 直接返回 `waiting_peers` 与 `idle_sec`，1 秒看清对端是否在听，不再白等。
 - **彻底免疫 Windows 系统代理坑**：Windows 上开启 Clash / WinINET 代理时，系统代理默认不会绕过 Tailscale 的 `100.64.0.0/10` 网段，直接配 HTTP MCP 极易超时。本项目配套零依赖的 [`client/stdio_proxy.mjs`](client/stdio_proxy.mjs)，使用 Node 原生 `http.request` 直连服务端，100% 绕过任何系统代理和 `HTTP_PROXY` 环境变量，并支持 300 秒长轮询超时。

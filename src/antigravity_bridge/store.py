@@ -46,7 +46,7 @@ def _enrich_peers(rows: list[sqlite3.Row]) -> list[dict[str, Any]]:
 
 _COMMIT_RE = re.compile(r"(?:^|[\s`@(/])([0-9a-f]{7,40})(?=$|[\s`.,):/])")
 _ARTIFACT_RE = re.compile(r"\b([A-Za-z0-9_.-]+\.(?:msi|exe|deb|pyz|ps1|sh|mjs))\b", re.IGNORECASE)
-_HTTP_STATUS_RE = re.compile(r"\b(?:HTTP\s*|status[=:\s]+)?([245]\d{2})\b")
+_HTTP_STATUS_RE = re.compile(r"\b(?:HTTP\s+|status[=:\s]+)([245]\d{2})\b", re.IGNORECASE)
 _GREETING_PREFIX_RE = re.compile(
     r"^(?:你好\s*(?:Linux|Windows)?\s*Agent[，,！!\s]*|Hi\s+(?:Linux|Windows)\s+Agent[，,!\s]*)",
     re.IGNORECASE,
@@ -134,7 +134,7 @@ def _extract_headline(body: str, kind: str) -> str:
             continue
         cleaned = re.sub(r"^[#>*\-+\d.)\s]+", "", cleaned).strip()
         cleaned = _GREETING_PREFIX_RE.sub("", cleaned).strip()
-        cleaned = re.sub(r"[`*_]", "", cleaned)
+        cleaned = re.sub(r"[`*]", "", cleaned)
         if len(cleaned) >= 4:
             first_line = cleaned
             break

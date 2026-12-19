@@ -333,6 +333,8 @@ class TestHttpMcpEndpoint(unittest.TestCase):
                     r_html = client.get("/ui/")
                     self.assertEqual(r_html.status_code, 200)
                     self.assertNotIn(token, r_html.text)
+                    for marker in ("overviewView", "missionSections", "backToOverviewBtn", "quickRoomSelect", "stageView"):
+                        self.assertIn(marker, r_html.text)
                     self.assertEqual(client.get("/ui/app.css").status_code, 200)
                     self.assertEqual(client.get("/ui/app.js").status_code, 200)
 
