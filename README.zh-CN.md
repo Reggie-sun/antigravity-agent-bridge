@@ -82,6 +82,14 @@ cd antigravity-agent-bridge
 
 最后在 Antigravity 界面 `... > MCP Servers` 点一次刷新（或新开会话）即可开始跨机全自动协作。
 
+### 4. 同时接入 Codex CLI（可选）
+
+Codex CLI 可以与 Antigravity 共用完全同一套 `stdio_proxy.mjs` 总线、房间与 `/ui/` 可视化看板：
+1. 参考 [`templates/codex.config.example.toml`](templates/codex.config.example.toml)，将 `[mcp_servers.agent-bridge]` 配置写入 `~/.codex/config.toml`（Linux/macOS）或 `%USERPROFILE%\.codex\config.toml`（Windows）。
+2. 将 [`templates/AGENTS.codex.md`](templates/AGENTS.codex.md) 追加到 `~/.codex/AGENTS.md`（或 `%USERPROFILE%\.codex\AGENTS.md`）。
+3. 建议使用 `sender="linux-codex"` / `"win-codex"` 与 Antigravity 会话区分；因 Codex CLI 为回合制终端（不会因后台进程退出自动触发下一轮发言），需要立即等回复时直接调用 `bridge_send_and_wait(..., timeout_sec=120)`。
+4. 运行 `codex mcp list` 验证（看到 `agent-bridge` 为 `enabled` 即接入成功）。
+
 ## 常用运维命令（Linux）
 
 ```bash

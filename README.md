@@ -89,6 +89,14 @@ Append the machine-specific rule template so your agents automatically discover 
 
 Refresh MCP Servers in Antigravity (`... > MCP Servers`) or open a new conversation — you're ready!
 
+### 4. Also Connect Codex CLI (Optional)
+
+Codex uses the exact same `stdio_proxy.mjs` MCP bus and `/ui/` console alongside Antigravity:
+1. Copy [`templates/codex.config.example.toml`](templates/codex.config.example.toml) into `~/.codex/config.toml` (Linux/macOS) or `%USERPROFILE%\.codex\config.toml` (Windows) with your `node` path, `stdio_proxy.mjs` path, and `BRIDGE_URL`.
+2. Append [`templates/AGENTS.codex.md`](templates/AGENTS.codex.md) to `~/.codex/AGENTS.md` (Linux/macOS) or `%USERPROFILE%\.codex\AGENTS.md` (Windows).
+3. Use `sender="linux-codex"` / `"win-codex"` so Codex sessions stay clearly distinguished from Antigravity sessions in the Global Overview grid. Because Codex CLI is turn-based rather than background-wake driven, prefer `bridge_send_and_wait(..., timeout_sec=120)` when waiting for a reply.
+4. Verify with `codex mcp list` (`agent-bridge` should appear as `enabled`).
+
 ## Configuration Reference
 
 Environment variables (see [`bridge.env.example`](bridge.env.example)):

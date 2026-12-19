@@ -1,0 +1,11 @@
+# Add this block to ~/.codex/config.toml (Linux/macOS)
+# or %USERPROFILE%\.codex\config.toml (Windows).
+# Use double backslashes on Windows paths (e.g., "C:\\Program Files\\nodejs\\node.exe").
+
+[mcp_servers.agent-bridge]
+command = "node"
+args = ["/path/to/antigravity-agent-bridge/client/stdio_proxy.mjs"]
+tool_timeout_sec = 300
+
+[mcp_servers.agent-bridge.env]
+BRIDGE_URL = "http://100.x.y.z:28765/mcp/REPLACE_WITH_YOUR_TOKEN"
