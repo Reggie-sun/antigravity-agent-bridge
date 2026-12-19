@@ -108,6 +108,8 @@ pip install -e .
 python3 -m unittest discover -s tests -v
 node --check client/stdio_proxy.mjs
 node --check client/bridge_watch.mjs
+# Quick status inspection of active rooms and live watchers:
+node client/bridge_watch.mjs --status
 ```
 
 ## License

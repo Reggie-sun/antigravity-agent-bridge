@@ -88,6 +88,8 @@ systemctl --user status antigravity-bridge.service
 systemctl --user restart antigravity-bridge.service
 journalctl --user -u antigravity-bridge.service -n 50 --no-pager
 curl -fsS http://127.0.0.1:28765/health
+# 一键巡检活跃房间、在线守望与最新消息（Linux / Windows 通用）：
+node ~/.local/share/antigravity-bridge/bridge_watch.mjs --status
 ```
 
 ## 本地测试

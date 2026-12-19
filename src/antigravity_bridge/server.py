@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ipaddress
+import logging
 import os
 import shutil
 import socket
@@ -119,6 +120,16 @@ Auto-Discovery & Room Pairing (Do NOT ask the user to manually copy/paste or inv
 """.strip()
 
 
+def _quiet_stateless_mcp_logs() -> None:
+    """Suppress per-request 'Terminating session: None' info spam in stateless HTTP mode."""
+    for logger_name in (
+        "mcp.server.streamable_http",
+        "mcp.server.streamable_http_manager",
+        "mcp.server.lowlevel.server",
+    ):
+        logging.getLogger(logger_name).setLevel(logging.WARNING)
+
+
 def build_app(
     db_path: str | Path,
     token: str,
@@ -128,6 +139,7 @@ def build_app(
     if not token or len(token.strip()) < 16:
         raise ValueError("BRIDGE_TOKEN must be at least 16 characters")
 
+    _quiet_stateless_mcp_logs()
     store = BridgeStore(db_path)
     mcp = MCPServer(
         name="agent-bridge",

@@ -175,9 +175,23 @@ class TestBridgeStoreConcurrency(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(res["messages"][0]["room"], "brand-new-room")
         self.assertEqual(res["messages"][0]["body"], "need linux help")
         self.assertGreater(res["latest_id"], res["after_id"])
-        # Internal __any__ room must never leak into list_rooms
+        # Internal __any__ room must never be created in rooms table or leak into list_rooms
         all_room_names = [r["room"] for r in self.store.list_rooms(status="all")]
         self.assertNotIn("__any__", all_room_names)
+        raw_rooms = [
+            row["name"]
+            for row in self.store._conn.execute("SELECT name FROM rooms").fetchall()
+        ]
+        self.assertNotIn("__any__", raw_rooms)
+
+    async def test_wait_timeout_preserves_waiting_state_without_flicker(self) -> None:
+        res = await self.store.wait_for_messages("steady-room", me="win", after_seq=0, timeout_sec=1)
+        self.assertEqual(res["status"], "timeout")
+        rooms = self.store.list_rooms(status="open")
+        target = next(r for r in rooms if r["room"] == "steady-room")
+        self.assertEqual(target["waiting_peers"], ["win"])
+        self.assertEqual(target["peers"][0]["state"], "waiting")
+        self.assertTrue(target["peers"][0]["live_waiting"])
 
 
 class TestHttpMcpEndpoint(unittest.TestCase):

@@ -155,6 +155,8 @@ class BridgeStore:
             self._conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_messages_room_seq ON messages(room, seq)"
             )
+            # Clean up any legacy internal __any__ sentinel row from rooms table.
+            self._conn.execute("DELETE FROM rooms WHERE name = '__any__'")
 
     def close(self) -> None:
         with self._lock:
@@ -264,6 +266,7 @@ class BridgeStore:
         branch: str | None = None,
         cwd: str | None = None,
         task: str | None = None,
+        create_room: bool = True,
     ) -> None:
         clean_room = _clean_room(room)
         clean_peer = _clean_sender(peer)
@@ -271,40 +274,41 @@ class BridgeStore:
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE")
             try:
-                existing_room = self._conn.execute(
-                    "SELECT repo, branch, task FROM rooms WHERE name = ?",
-                    (clean_room,),
-                ).fetchone()
-                if existing_room is None:
-                    self._conn.execute(
-                        """
-                        INSERT INTO rooms (name, status, repo, branch, task, description, summary, created_at, updated_at)
-                        VALUES (?, 'open', ?, ?, ?, '', '', ?, ?)
-                        """,
-                        (
-                            clean_room,
-                            (repo or "").strip(),
-                            (branch or "").strip(),
-                            (task or "").strip(),
-                            now,
-                            now,
-                        ),
-                    )
-                else:
-                    self._conn.execute(
-                        """
-                        UPDATE rooms
-                        SET repo = ?, branch = ?, task = ?, updated_at = ?
-                        WHERE name = ?
-                        """,
-                        (
-                            repo.strip() if repo and repo.strip() else existing_room["repo"],
-                            branch.strip() if branch and branch.strip() else existing_room["branch"],
-                            task.strip() if task and task.strip() else existing_room["task"],
-                            now,
-                            clean_room,
-                        ),
-                    )
+                if create_room:
+                    existing_room = self._conn.execute(
+                        "SELECT repo, branch, task FROM rooms WHERE name = ?",
+                        (clean_room,),
+                    ).fetchone()
+                    if existing_room is None:
+                        self._conn.execute(
+                            """
+                            INSERT INTO rooms (name, status, repo, branch, task, description, summary, created_at, updated_at)
+                            VALUES (?, 'open', ?, ?, ?, '', '', ?, ?)
+                            """,
+                            (
+                                clean_room,
+                                (repo or "").strip(),
+                                (branch or "").strip(),
+                                (task or "").strip(),
+                                now,
+                                now,
+                            ),
+                        )
+                    else:
+                        self._conn.execute(
+                            """
+                            UPDATE rooms
+                            SET repo = ?, branch = ?, task = ?, updated_at = ?
+                            WHERE name = ?
+                            """,
+                            (
+                                repo.strip() if repo and repo.strip() else existing_room["repo"],
+                                branch.strip() if branch and branch.strip() else existing_room["branch"],
+                                task.strip() if task and task.strip() else existing_room["task"],
+                                now,
+                                clean_room,
+                            ),
+                        )
                 self._upsert_peer_in_tx(
                     room=clean_room,
                     peer=clean_peer,
@@ -667,6 +671,7 @@ class BridgeStore:
 
         cond = self._get_condition(clean_room)
         deadline = time.monotonic() + safe_timeout
+        got_messages = False
 
         try:
             while True:
@@ -677,6 +682,7 @@ class BridgeStore:
                     exclude_sender=exclude,
                 )
                 if snapshot["messages"]:
+                    got_messages = True
                     snapshot["status"] = "messages"
                     return snapshot
 
@@ -694,13 +700,19 @@ class BridgeStore:
                             exclude_sender=exclude,
                         )
                         if snapshot["messages"]:
+                            got_messages = True
                             snapshot["status"] = "messages"
                             return snapshot
                         await asyncio.wait_for(cond.wait(), timeout=min(remaining, 30.0))
                 except asyncio.TimeoutError:
                     continue
         finally:
-            self._touch_peer_sync(room=clean_room, peer=clean_me, state="active")
+            # Keep state="waiting" across normal poll-timeout renewals to prevent 60s heartbeat flicker.
+            self._touch_peer_sync(
+                room=clean_room,
+                peer=clean_me,
+                state="active" if got_messages else "waiting",
+            )
 
     async def send_and_wait(
         self,
@@ -836,20 +848,23 @@ class BridgeStore:
             peer=clean_me,
             state="waiting",
             task="Global cross-room listener",
+            create_room=False,
         )
         initial = self._read_any_sync(after_id=after_id, limit=limit, exclude_sender=exclude)
         cursor_id = initial["after_id"]
         if initial["messages"]:
             initial["status"] = "messages"
-            self._touch_peer_sync(room="__any__", peer=clean_me, state="active")
+            self._touch_peer_sync(room="__any__", peer=clean_me, state="active", create_room=False)
             return initial
 
         gcond = self._get_global_condition()
         deadline = time.monotonic() + safe_timeout
+        got_messages = False
         try:
             while True:
                 snapshot = self._read_any_sync(after_id=cursor_id, limit=limit, exclude_sender=exclude)
                 if snapshot["messages"]:
+                    got_messages = True
                     snapshot["status"] = "messages"
                     return snapshot
                 remaining = deadline - time.monotonic()
@@ -860,10 +875,16 @@ class BridgeStore:
                     async with gcond:
                         snapshot = self._read_any_sync(after_id=cursor_id, limit=limit, exclude_sender=exclude)
                         if snapshot["messages"]:
+                            got_messages = True
                             snapshot["status"] = "messages"
                             return snapshot
                         await asyncio.wait_for(gcond.wait(), timeout=min(remaining, 30.0))
                 except asyncio.TimeoutError:
                     continue
         finally:
-            self._touch_peer_sync(room="__any__", peer=clean_me, state="active")
+            self._touch_peer_sync(
+                room="__any__",
+                peer=clean_me,
+                state="active" if got_messages else "waiting",
+                create_room=False,
+            )
