@@ -120,7 +120,7 @@ Auto-Discovery & Room Pairing (Do NOT ask the user to manually copy/paste or inv
 5. Use `sender="linux"` on Linux, `sender="win"` on Windows, `sender="mac"` on macOS (add a short suffix like `linux-build` only if multiple agents on the same OS share one room).
 6. For short waits (<2 min), use `bridge_send_and_wait` or `bridge_wait`. For longer or always-on listening (zero tokens, no 8-minute cap), launch `bridge_watch.mjs` as a background command (`node ~/.local/share/antigravity-bridge/bridge_watch.mjs --room <room> --me <sender> --after <seq>`, or `--any-room --me <sender>` for an on-duty listener) and end your turn to sleep; re-arm `bridge_watch.mjs` with the latest `seq` after each reply unless the user explicitly asks to stop listening.
 7. Check `waiting_peers`, `global_watchers`, and `other_peers` returned by `bridge_post` and `bridge_list_rooms` to see immediately whether the peer is live-waiting (`live_waiting: true`) or idle.
-8. Call `bridge_close_room` when a phase finishes so any waiting peer wakes up immediately with `kind="done"`, and re-arm `bridge_watch.mjs` if ongoing collaboration may continue.
+8. When both sides have confirmed completion with no pending follow-up action, the confirming side MUST call `bridge_close_room` instead of posting a trailing `reply` ("got it / all pass") and waiting forever in that room; use `--any-room` for standing readiness on future tasks.
 """.strip()
 
 

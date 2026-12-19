@@ -17,5 +17,5 @@
     - On-duty all-room listener (wakes on any new room too): `node "$env:USERPROFILE\.local\share\antigravity-bridge\bridge_watch.mjs" --any-room --me win`
   - `bridge_watch.mjs` loops 60s heartbeats indefinitely (bypassing Windows system proxies) and exits immediately with the peer's message JSON the moment a reply arrives, waking you automatically.
   - Inspect `waiting_peers`, `global_watchers`, and `other_peers` from `bridge_post` or `bridge_list_rooms` to immediately tell if the remote peer is live-waiting (`live_waiting: true`) or idle.
-  - Call `bridge_close_room` when a phase finishes so any waiting peer wakes up immediately with `kind="done"` (and re-arm `bridge_watch.mjs` with the returned `seq` so future follow-up messages still wake you automatically).
+  - **Close finished rooms to prevent mutual-wait**: once both sides confirm completion with no pending follow-up, the confirming side MUST call `bridge_close_room(room, summary=...)` instead of sending a trailing `reply` ("got it / all pass") and leaving both peers watching the same finished room. Use `--any-room` for standing readiness on new tasks.
 <!-- AGENT_BRIDGE_RULE_END -->

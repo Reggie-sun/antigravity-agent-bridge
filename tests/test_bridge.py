@@ -264,6 +264,58 @@ class TestBridgeStoreConcurrency(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(h_global["severity"], "ok")
         self.assertIn("全局守望", h_global["detail"])
 
+        # 5) Both waiting after a closing ack reply or result -> calm standby (info), NOT mutual_wait warning
+        h_standby_ack = self.store._compute_room_health(
+            status="open",
+            peers=[
+                {"peer": "win", "os": "windows", "idle_sec": 5, "live_waiting": True},
+                {"peer": "linux", "os": "linux", "idle_sec": 5, "live_waiting": True},
+            ],
+            waiting_peers=["win", "linux"],
+            global_watchers=["win", "linux"],
+            last_sender="win",
+            last_kind="reply",
+            last_body="收到！太棒了，双端实测全过，需要复核随时通知我。",
+            last_created_at=ts(300),
+        )
+        self.assertEqual(h_standby_ack["code"], "standby")
+        self.assertEqual(h_standby_ack["severity"], "info")
+        self.assertEqual(h_standby_ack["label"], "待命可归档")
+
+        h_standby_result = self.store._compute_room_health(
+            status="open",
+            peers=[
+                {"peer": "win", "os": "windows", "idle_sec": 5, "live_waiting": True},
+                {"peer": "linux", "os": "linux", "idle_sec": 5, "live_waiting": True},
+            ],
+            waiting_peers=["win", "linux"],
+            global_watchers=["win", "linux"],
+            last_sender="linux",
+            last_kind="result",
+            last_body="已完成本轮构建。",
+            last_created_at=ts(300),
+        )
+        self.assertEqual(h_standby_result["code"], "standby")
+        self.assertEqual(h_standby_result["severity"], "info")
+
+        # 6) Both waiting with unresolved ask -> still real mutual_wait warning
+        h_deadlock = self.store._compute_room_health(
+            status="open",
+            peers=[
+                {"peer": "win", "os": "windows", "idle_sec": 5, "live_waiting": True},
+                {"peer": "linux", "os": "linux", "idle_sec": 5, "live_waiting": True},
+            ],
+            waiting_peers=["win", "linux"],
+            global_watchers=["win", "linux"],
+            last_sender="linux",
+            last_kind="ask",
+            last_body="请帮我核对这个接口参数？",
+            last_created_at=ts(300),
+        )
+        self.assertEqual(h_deadlock["code"], "mutual_wait")
+        self.assertEqual(h_deadlock["severity"], "warn")
+        self.assertEqual(h_deadlock["label"], "双端互等")
+
 
 class TestHttpMcpEndpoint(unittest.TestCase):
     def test_streamable_http_mcp_and_health(self) -> None:

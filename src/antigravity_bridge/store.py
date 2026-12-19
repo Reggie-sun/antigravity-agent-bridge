@@ -17,6 +17,11 @@ VALID_KINDS = {"msg", "ask", "reply", "result", "handoff", "blocker", "done"}
 PEER_IDLE_WARN_SEC = 180
 ACTIVE_WORK_WINDOW_SEC = 1200
 
+_CLOSING_ACK_RE = re.compile(
+    r"(实测全过|全部通过|验收通过|已闭环|已收口|随时通知|随时叫我|all\s+pass|all\s+green|lgtm|looks\s+good|ready\s+to\s+close)",
+    re.IGNORECASE,
+)
+
 
 def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
@@ -1134,6 +1139,7 @@ class BridgeStore:
         last_sender: str | None,
         last_kind: str | None,
         last_created_at: str | None,
+        last_body: str = "",
         summary: str = "",
     ) -> dict[str, Any]:
         last_age = _idle_seconds(last_created_at)
@@ -1155,6 +1161,19 @@ class BridgeStore:
             }
         waiting_os = {p.get("os") for p in peers if p.get("live_waiting") and p.get("os") != "unknown"}
         if len(waiting_os) >= 2:
+            if last_kind in {"result", "done"} or (
+                last_kind == "reply" and bool(_CLOSING_ACK_RE.search(last_body or ""))
+            ):
+                return {
+                    "code": "standby",
+                    "severity": "info",
+                    "label": "待命可归档",
+                    "detail": (
+                        f"双端已在线待命（{', '.join(waiting_peers)}），"
+                        "上轮已回执；若任务完成可直接关闭归档"
+                    ),
+                    "last_age_sec": last_age,
+                }
             return {
                 "code": "mutual_wait",
                 "severity": "warn",
@@ -1278,6 +1297,7 @@ class BridgeStore:
                 last_sender=r["last_sender"],
                 last_kind=r["last_kind"],
                 last_created_at=last_ts,
+                last_body=last_msg["body"] if last_msg else "",
                 summary=r.get("summary", ""),
             )
             recent_steps = []
@@ -1375,6 +1395,7 @@ class BridgeStore:
             last_sender=last_msg["sender"] if last_msg else None,
             last_kind=last_msg["kind"] if last_msg else None,
             last_created_at=last_msg["created_at"] if last_msg else (room_row["updated_at"] if room_row else None),
+            last_body=last_msg["body"] if last_msg else "",
             summary=summary,
         )
         return {
