@@ -3,24 +3,14 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Antigravity Agent Bridge — 实时协同控制台</title>
+  <title>Antigravity Agent Bridge — 实时 Agent 协同舞台</title>
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 20' fill='none' stroke='%2338bdf8' stroke-width='1.8'%3E%3Ccircle cx='5' cy='10' r='2.5'/%3E%3Ccircle cx='15' cy='5.5' r='2.5'/%3E%3Ccircle cx='15' cy='14.5' r='2.5'/%3E%3Cpath d='M7.3 9L12.7 6.5M7.3 11L12.7 13.5'/%3E%3C/svg%3E" />
   <link rel="stylesheet" href="./app.css" />
 </head>
 <body>
-  <div class="app-shell" id="appShell" data-mobile-view="list">
+  <div class="app-shell" id="appShell">
     <header class="topbar" role="banner">
       <div class="topbar-left">
-        <button
-          type="button"
-          class="icon-btn mobile-back-btn"
-          id="mobileBackBtn"
-          aria-label="返回房间列表"
-        >
-          <svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="M12.5 4.5L7 10l5.5 5.5" />
-          </svg>
-        </button>
         <div class="brand">
           <span class="brand-mark" aria-hidden="true">
             <svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
@@ -32,6 +22,27 @@
           </span>
           <h1 class="brand-title">Agent Bridge</h1>
         </div>
+
+        <nav class="view-tabs" aria-label="视图切换">
+          <button type="button" class="view-tab" id="tabStage" data-view="stage" aria-pressed="true">
+            <svg viewBox="0 0 18 18" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="2" y="4" width="5" height="10" rx="1.5" />
+              <rect x="11" y="4" width="5" height="10" rx="1.5" />
+              <path d="M7 7.5h4M11 10.5H7" />
+            </svg>
+            <span>协同舞台</span>
+          </button>
+          <button type="button" class="view-tab" id="tabFleet" data-view="fleet" aria-pressed="false">
+            <svg viewBox="0 0 18 18" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M2.5 5h13M2.5 9h13M2.5 13h13" />
+              <circle cx="6" cy="5" r="1.4" fill="currentColor" stroke="none" />
+              <circle cx="11" cy="9" r="1.4" fill="currentColor" stroke="none" />
+              <circle cx="8" cy="13" r="1.4" fill="currentColor" stroke="none" />
+            </svg>
+            <span>总览地图</span>
+          </button>
+        </nav>
+
         <div class="sse-pill" id="sseStatus" data-state="connecting" aria-live="polite">
           <span class="status-dot" aria-hidden="true"></span>
           <span id="sseStatusText">连接中</span>
@@ -40,7 +51,7 @@
 
       <div class="topbar-metrics" aria-label="实时总览指标">
         <span class="metric-item">
-          <span class="metric-label">开放房间</span>
+          <span class="metric-label">活跃房间</span>
           <strong class="metric-value" id="metricOpen">0</strong>
         </span>
         <span class="metric-sep" aria-hidden="true"></span>
@@ -55,7 +66,7 @@
         </span>
         <span class="metric-sep" aria-hidden="true"></span>
         <span class="metric-item">
-          <span class="metric-label">总消息</span>
+          <span class="metric-label">总交接</span>
           <strong class="metric-value" id="metricMessages">0</strong>
         </span>
       </div>
@@ -80,150 +91,198 @@
     </header>
 
     <div class="offline-banner" id="offlineBanner" role="alert" hidden>
-      <span id="offlineBannerText">实时流连接已中断，正在自动重连…</span>
+      <span>实时流连接已中断，正在自动重连…</span>
       <button type="button" class="text-btn" id="retryConnectBtn">立即重试</button>
     </div>
 
-    <div class="workspace">
-      <aside class="sidebar" aria-label="协同房间列表">
-        <div class="sidebar-controls">
-          <label class="search-field" aria-label="筛选房间">
-            <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <circle cx="9" cy="9" r="5.5" />
-              <path d="M13.5 13.5L17 17" />
-            </svg>
-            <input
-              type="search"
-              id="roomSearch"
-              placeholder="搜索房间 (/)"
-              autocomplete="off"
-            />
-          </label>
-          <div class="segmented" role="tablist" aria-label="房间状态筛选">
-            <button type="button" class="seg-btn" role="tab" data-filter="open" aria-selected="false">开放</button>
-            <button type="button" class="seg-btn" role="tab" data-filter="all" aria-selected="true">全部</button>
-            <button type="button" class="seg-btn" role="tab" data-filter="closed" aria-selected="false">已归档</button>
-          </div>
-          <div class="global-watchers-row" id="globalWatchersRow">
-            <span class="gw-label">全局值班</span>
-            <span class="gw-value" id="globalWatchersText">无</span>
+    <main class="main-canvas" id="mainCanvas">
+      <!-- VIEW 1: SINGLE-ROOM VISUAL AGENT STAGE -->
+      <section class="stage-view" id="stageView" aria-label="单房实时 Agent 协同舞台">
+        <!-- Room Switcher Strip -->
+        <div class="room-strip-bar">
+          <div class="room-pills" id="roomPills" role="tablist" aria-label="切换并发房间"></div>
+          <div class="stage-quick-actions">
+            <button type="button" class="btn-secondary" id="openComposerBtn">
+              <svg viewBox="0 0 18 18" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M2.5 14.5l3.2-.8L14.3 5a1.5 1.5 0 0 0-2.1-2.1L3.6 11.5l-.8 3z" />
+              </svg>
+              <span>发指令</span>
+            </button>
+            <button type="button" class="btn-secondary" id="toggleCloseBtn" hidden>关闭房间</button>
           </div>
         </div>
 
-        <nav class="room-list" id="roomList" aria-label="任务房间">
-          <div class="state-box" id="roomListLoading">正在加载协同房间…</div>
-        </nav>
-      </aside>
+        <!-- Inline Close Confirm Bar -->
+        <form class="inline-bar warn-bar" id="closeConfirmBar" hidden>
+          <input
+            type="text"
+            id="closeSummaryInput"
+            placeholder="可选：填写收口总结（确认后会立刻唤醒正在守望的对端）"
+            autocomplete="off"
+          />
+          <button type="submit" class="btn-danger" id="confirmCloseBtn">确认关闭</button>
+          <button type="button" class="btn-ghost" id="cancelCloseBtn">取消</button>
+        </form>
 
-      <main class="detail-pane" id="detailPane" aria-live="polite">
-        <div class="empty-stage" id="emptyStage">
-          <svg viewBox="0 0 24 24" width="32" height="32" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <rect x="3" y="4" width="18" height="14" rx="2" />
-            <path d="M8 20h8M12 18v2M7.5 9.5h9M7.5 13h5.5" />
-          </svg>
-          <h2>选择一个房间查看跨机协同实况</h2>
-          <p>Linux 与 Windows Agent 在同一任务房间内发送的消息、心跳状态和耗时指标都会通过 SSE 实时呈现在这里。</p>
+        <!-- Inline Human Composer Popover Bar -->
+        <form class="inline-bar composer-bar" id="composerBar" hidden>
+          <select id="composerSender" aria-label="发送身份">
+            <option value="user" selected>user（人工）</option>
+            <option value="linux">linux</option>
+            <option value="win">win</option>
+          </select>
+          <select id="composerKind" aria-label="消息类型">
+            <option value="msg" selected>msg</option>
+            <option value="ask">ask</option>
+            <option value="handoff">handoff</option>
+            <option value="blocker">blocker</option>
+          </select>
+          <input
+            type="text"
+            id="composerInput"
+            placeholder="输入一句话指令，实时唤醒当前房间正在守望的 Agent（Enter 发送）…"
+            autocomplete="off"
+          />
+          <button type="submit" class="btn-primary" id="composerSendBtn">发送</button>
+          <button type="button" class="btn-ghost" id="cancelComposerBtn">收起</button>
+          <span class="composer-feedback" id="composerFeedback" aria-live="polite" hidden></span>
+        </form>
+
+        <!-- Empty State -->
+        <div class="empty-stage" id="emptyStage" hidden>
+          <div class="empty-graphic" aria-hidden="true" id="emptyGraphic"></div>
+          <h2>等待跨机 Agent 加入桥梁</h2>
+          <p>当 Linux 或 Windows 上的 Antigravity 会话通过 <code>agent-bridge</code> 发起协作时，双方角色工位与实时数据流会自动出现在这里。</p>
         </div>
 
-        <section class="room-stage" id="roomStage" hidden>
-          <div class="room-header">
-            <div class="room-heading-group">
-              <div class="room-title-row">
-                <h2 class="room-title" id="detailRoomTitle"></h2>
-                <span class="health-badge" id="detailHealthBadge" data-severity="ok"></span>
-              </div>
-              <p class="room-task" id="detailRoomTask"></p>
-              <div class="room-meta-row" id="detailRoomMeta"></div>
+        <!-- Active Visual Stage -->
+        <div class="stage-content" id="stageContent" hidden>
+          <!-- Stage Header Banner -->
+          <div class="stage-meta-bar">
+            <div class="stage-title-block">
+              <h2 class="stage-room-title" id="stageRoomTitle"></h2>
+              <span class="health-badge" id="stageHealthBadge" data-severity="ok"></span>
             </div>
-            <div class="room-header-actions">
-              <button type="button" class="btn-secondary" id="toggleCloseBtn">关闭房间</button>
-            </div>
+            <p class="stage-task-line" id="stageTaskLine"></p>
+            <div class="stage-meta-chips" id="stageMetaChips"></div>
           </div>
 
-          <form class="close-confirm-bar" id="closeConfirmBar" hidden>
-            <input
-              type="text"
-              id="closeSummaryInput"
-              placeholder="可选：填写收口总结（会立刻唤醒正在等待的对端）"
-              autocomplete="off"
-            />
-            <button type="submit" class="btn-danger" id="confirmCloseBtn">确认关闭</button>
-            <button type="button" class="btn-ghost" id="cancelCloseBtn">取消</button>
-          </form>
-
-          <section class="sync-strip" aria-label="双端协同健康态">
-            <div class="peer-node" id="peerNodeLinux">
-              <div class="peer-head">
-                <span class="role-tag" data-role="linux">Linux</span>
-                <span class="peer-state" id="peerLinuxState">离线</span>
+          <!-- Centerpiece: Visual Agent Stage Canvas -->
+          <section class="visual-stage" id="visualStage" aria-label="双端 Agent 实时可视化舞台">
+            <!-- Linux Agent Workstation -->
+            <article class="agent-station" id="stationLinux" data-os="linux" data-state="offline">
+              <div class="speech-bubble" id="bubbleLinux">
+                <div class="bubble-headline" id="bubbleLinuxText">尚未加入本房间</div>
+                <div class="bubble-badges" id="bubbleLinuxBadges"></div>
               </div>
-              <div class="peer-sub" id="peerLinuxSub">暂无活跃心跳</div>
+              <div class="avatar-stage" id="avatarLinux" aria-hidden="true"></div>
+              <div class="station-footer">
+                <span class="os-chip" data-role="linux">Linux Agent</span>
+                <span class="station-state-label" id="stateLabelLinux">离线</span>
+              </div>
+              <div class="station-sub" id="subLinux">-</div>
+            </article>
+
+            <!-- Animated Bridge Channel -->
+            <div class="bridge-center" id="bridgeCenter">
+              <div class="bridge-svg-wrap" id="bridgeSvgWrap" aria-hidden="true"></div>
+              <button type="button" class="handoff-pill" id="latestHandoffPill" title="点击查看最新交接原文">
+                <span class="handoff-dir" id="handoffDir">#0</span>
+                <span class="handoff-text" id="handoffText">等待交接…</span>
+              </button>
+              <div class="bridge-diag" id="bridgeDiag"></div>
             </div>
 
-            <div class="sync-bridge-core">
-              <div class="sync-flow-line" aria-hidden="true">
-                <span class="sync-arrow">
-                  <svg viewBox="0 0 24 14" width="24" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
-                    <path d="M2 5h19m-3.5-3.5L21 5l-3.5 3.5" />
-                    <path d="M22 9H3m3.5 3.5L3 9l3.5-3.5" />
-                  </svg>
-                </span>
+            <!-- Windows Agent Workstation -->
+            <article class="agent-station" id="stationWin" data-os="win" data-state="offline">
+              <div class="speech-bubble" id="bubbleWin">
+                <div class="bubble-headline" id="bubbleWinText">尚未加入本房间</div>
+                <div class="bubble-badges" id="bubbleWinBadges"></div>
               </div>
-              <div class="sync-summary" id="syncHealthDetail">等待数据…</div>
-              <div class="sync-stats" id="syncStatsLine"></div>
-            </div>
-
-            <div class="peer-node" id="peerNodeWin">
-              <div class="peer-head">
-                <span class="role-tag" data-role="win">Windows</span>
-                <span class="peer-state" id="peerWinState">离线</span>
+              <div class="avatar-stage" id="avatarWin" aria-hidden="true"></div>
+              <div class="station-footer">
+                <span class="os-chip" data-role="win">Windows Agent</span>
+                <span class="station-state-label" id="stateLabelWin">离线</span>
               </div>
-              <div class="peer-sub" id="peerWinSub">暂无活跃心跳</div>
-            </div>
+              <div class="station-sub" id="subWin">-</div>
+            </article>
           </section>
 
-          <div class="extra-peers-bar" id="extraPeersBar" hidden></div>
+          <!-- Visual Step Pipeline (Graphical Flow Graph) -->
+          <section class="flow-section" aria-label="协同步骤流程图">
+            <div class="flow-section-head">
+              <h3 class="flow-heading">协同流程节点</h3>
+              <span class="flow-hint" id="flowSummaryHint">点击任意节点展开完整原始日志</span>
+            </div>
+            <div class="flow-scroll" id="flowScroll">
+              <ol class="flow-track" id="flowTrack"></ol>
+            </div>
+          </section>
+        </div>
+      </section>
 
-          <div class="timeline-wrap" id="timelineWrap">
-            <ol class="timeline" id="messageTimeline"></ol>
-            <button type="button" class="jump-bottom-btn" id="jumpBottomBtn" hidden>
-              回到底部
-            </button>
+      <!-- VIEW 2: CONCURRENT FLEET MAP -->
+      <section class="fleet-view" id="fleetView" aria-label="多并发房间总览地图" hidden>
+        <div class="fleet-toolbar">
+          <div class="fleet-title-group">
+            <h2 class="fleet-heading">并发任务总览地图</h2>
+            <span class="gw-pill" id="fleetGlobalWatchers">全局值班：无</span>
           </div>
+          <div class="fleet-controls">
+            <label class="search-field" aria-label="搜索并发房间">
+              <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <circle cx="9" cy="9" r="5.5" />
+                <path d="M13.5 13.5L17 17" />
+              </svg>
+              <input type="search" id="fleetSearch" placeholder="搜索房间或任务 (/)" autocomplete="off" />
+            </label>
+            <div class="segmented" role="tablist" aria-label="筛选房间状态">
+              <button type="button" class="seg-btn" role="tab" data-filter="open" aria-selected="false">开放</button>
+              <button type="button" class="seg-btn" role="tab" data-filter="all" aria-selected="true">全部</button>
+              <button type="button" class="seg-btn" role="tab" data-filter="closed" aria-selected="false">已归档</button>
+            </div>
+          </div>
+        </div>
 
-          <form class="composer" id="composerForm">
-            <div class="composer-top">
-              <label class="composer-select-wrap">
-                <span>发送身份</span>
-                <select id="composerSender" aria-label="发送身份">
-                  <option value="user" selected>user（人工干预）</option>
-                  <option value="linux">linux</option>
-                  <option value="win">win</option>
-                </select>
-              </label>
-              <label class="composer-select-wrap">
-                <span>类型</span>
-                <select id="composerKind" aria-label="消息类型">
-                  <option value="msg" selected>msg</option>
-                  <option value="ask">ask</option>
-                  <option value="handoff">handoff</option>
-                  <option value="blocker">blocker</option>
-                </select>
-              </label>
-              <span class="composer-hint" id="composerFeedback" aria-live="polite">发送后会立刻唤醒该房间正在等待的 Agent（Ctrl+Enter）</span>
-            </div>
-            <div class="composer-input-row">
-              <textarea
-                id="composerBody"
-                rows="2"
-                placeholder="直接往当前房间发一条指令或补充信息，实时唤醒正在监听的 Agent…"
-              ></textarea>
-              <button type="submit" class="btn-primary" id="composerSendBtn">发送</button>
-            </div>
-          </form>
-        </section>
-      </main>
-    </div>
+        <div class="fleet-columns-head" aria-hidden="true">
+          <span>Linux 节点</span>
+          <span>实时协同管道与步骤轨迹</span>
+          <span>Windows 节点</span>
+        </div>
+        <div class="fleet-lanes" id="fleetLanes"></div>
+      </section>
+    </main>
+
+    <!-- Slide-Over Detail Drawer (On-Demand Full Message Log) -->
+    <div class="drawer-backdrop" id="drawerBackdrop" hidden></div>
+    <aside class="detail-drawer" id="detailDrawer" aria-label="节点原始消息详情" hidden>
+      <div class="drawer-head">
+        <div class="drawer-title-row">
+          <span class="os-chip" id="drawerRoleChip" data-role="linux">linux</span>
+          <span class="drawer-seq" id="drawerSeq">#1</span>
+          <span class="kind-tag" id="drawerKindTag">ask</span>
+        </div>
+        <div class="drawer-nav-actions">
+          <button type="button" class="icon-btn" id="drawerPrevBtn" aria-label="上一节点">
+            <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M12.5 4.5L7 10l5.5 5.5" />
+            </svg>
+          </button>
+          <button type="button" class="icon-btn" id="drawerNextBtn" aria-label="下一节点">
+            <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M7.5 4.5L13 10l-5.5 5.5" />
+            </svg>
+          </button>
+          <button type="button" class="icon-btn" id="drawerCloseBtn" aria-label="关闭详情抽屉">
+            <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M5 5l10 10M15 5L5 15" />
+            </svg>
+          </button>
+        </div>
+      </div>
+      <div class="drawer-submeta" id="drawerSubmeta"></div>
+      <div class="drawer-body" id="drawerBody"></div>
+    </aside>
   </div>
 
   <script src="./app.js" defer></script>

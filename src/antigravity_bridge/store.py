@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import sqlite3
 import threading
 import time
@@ -41,6 +42,173 @@ def _enrich_peers(rows: list[sqlite3.Row]) -> list[dict[str, Any]]:
         item["live_waiting"] = bool(item.get("state") == "waiting" and idle is not None and idle <= 180)
         peers.append(item)
     return peers
+
+
+_COMMIT_RE = re.compile(r"(?:^|[\s`@(/])([0-9a-f]{7,40})(?=$|[\s`.,):/])")
+_ARTIFACT_RE = re.compile(r"\b([A-Za-z0-9_.-]+\.(?:msi|exe|deb|pyz|ps1|sh|mjs))\b", re.IGNORECASE)
+_HTTP_STATUS_RE = re.compile(r"\b(?:HTTP\s*|status[=:\s]+)?([245]\d{2})\b")
+_GREETING_PREFIX_RE = re.compile(
+    r"^(?:你好\s*(?:Linux|Windows)?\s*Agent[，,！!\s]*|Hi\s+(?:Linux|Windows)\s+Agent[，,!\s]*)",
+    re.IGNORECASE,
+)
+
+
+def _match_primary_action(text: str) -> str | None:
+    if any(k in text for k in ("原子发布", "原子替换", "正式发布", "公网下载入口", "发布到", "已上线", "deploy", "release")):
+        return "deploy"
+    if any(
+        k in text
+        for k in (
+            "门禁",
+            "实扫",
+            "mpcmdrun",
+            "self-test",
+            "selftest",
+            "threats=0",
+            "result=pass",
+            "回归",
+            "验收",
+            "全部通过",
+            "校验通过",
+            "真机",
+        )
+    ):
+        return "test"
+    if any(k in text for k in ("构建", "打包", "wixl", "build", "编译")):
+        return "build"
+    if any(k in text for k in ("修复", "排查", "根因", "fix", "诊断", "bug")):
+        return "fix"
+    return None
+
+
+def _infer_action_type(kind: str, body: str) -> str:
+    low = body.lower()
+    if kind == "done" or "room closed" in low or "闭环完成" in low or "全部完成" in low:
+        return "done"
+    if kind == "blocker" or any(k in low for k in ("病毒", "拦截", "blocker", "error_virus", "result=fail", "503", "401")):
+        return "alert"
+
+    lead = _extract_headline(body, kind).lower()
+    lead_action = _match_primary_action(lead)
+    if lead_action is not None:
+        return lead_action
+
+    body_action = _match_primary_action(low)
+    if body_action is not None:
+        return body_action
+
+    if any(k in low for k in (".msi", ".exe")):
+        return "build"
+    if any(k in low for k in ("发布", "上线", "推送", "push")):
+        return "deploy"
+    if any(k in low for k in ("验证", "实测", "test", "pass")):
+        return "test"
+    return "sync"
+
+
+def _truncate_clean(text: str, max_len: int = 44) -> str:
+    if len(text) <= max_len:
+        return text
+    cut = text[: max_len - 1]
+    # Avoid splitting an ASCII word mid-token
+    if cut and cut[-1].isascii() and cut[-1].isalnum() and text[max_len - 1].isascii() and text[max_len - 1].isalnum():
+        trimmed = re.sub(r"[A-Za-z0-9_.-]+$", "", cut).rstrip()
+        if len(trimmed) >= 12:
+            cut = trimmed
+    return cut.rstrip(" ，,、:：;；") + "…"
+
+
+def _extract_headline(body: str, kind: str) -> str:
+    text = str(body or "").strip()
+    if not text:
+        return "空消息"
+    if text.startswith("Room closed. Summary:"):
+        text = text[len("Room closed. Summary:") :].strip()
+    elif text == "Room closed.":
+        return "任务已归档关闭"
+
+    first_line = ""
+    for raw_line in text.splitlines():
+        cleaned = raw_line.strip()
+        if not cleaned or cleaned.startswith("```"):
+            continue
+        cleaned = re.sub(r"^[#>*\-+\d.)\s]+", "", cleaned).strip()
+        cleaned = _GREETING_PREFIX_RE.sub("", cleaned).strip()
+        cleaned = re.sub(r"[`*_]", "", cleaned)
+        if len(cleaned) >= 4:
+            first_line = cleaned
+            break
+    if not first_line:
+        first_line = re.sub(r"\s+", " ", text)
+    for sep in ("。", "；", "：", "\n"):
+        idx = first_line.find(sep)
+        if 12 <= idx <= 42:
+            first_line = first_line[:idx]
+            break
+    return _truncate_clean(first_line, 44)
+
+
+def _extract_badges(body: str, kind: str, meta: dict[str, Any] | None = None) -> list[dict[str, str]]:
+    badges: list[dict[str, str]] = []
+    seen: set[str] = set()
+
+    def add(label: str, tone: str = "neutral") -> None:
+        key = label.lower()
+        if key in seen or len(badges) >= 4:
+            return
+        seen.add(key)
+        badges.append({"label": label, "tone": tone})
+
+    low = body.lower()
+    if "threats=0" in low:
+        add("THREATS=0", "ok")
+    if "result=pass" in low or re.search(r"\bpass\b", low) or "全部通过" in body or "校验通过" in body:
+        add("PASS", "ok")
+    elif "result=fail" in low or "拦截" in body or kind == "blocker":
+        add("ALERT", "danger")
+    elif kind == "done":
+        add("DONE", "ok")
+
+    for m in _ARTIFACT_RE.finditer(body):
+        add(m.group(1), "artifact")
+        if len(badges) >= 3:
+            break
+
+    # Pull commit hash from meta first, then body
+    meta_dict = meta if isinstance(meta, dict) else {}
+    for k, v in meta_dict.items():
+        if "commit" in str(k).lower() and isinstance(v, str) and len(v) >= 7:
+            add(f"@{v[:7]}", "commit")
+            break
+    else:
+        for m in _COMMIT_RE.finditer(body):
+            cand = m.group(1)
+            # Skip pure digits or obvious hex-like words
+            if cand.isdigit():
+                continue
+            if any(c.isdigit() for c in cand) and any(c in "abcdef" for c in cand):
+                add(f"@{cand[:7]}", "commit")
+                break
+
+    if len(badges) < 4:
+        http_m = _HTTP_STATUS_RE.search(body)
+        if http_m and http_m.group(1) in {"200", "401", "403", "404", "500", "502", "503"}:
+            code = http_m.group(1)
+            add(f"HTTP {code}", "ok" if code == "200" else "danger")
+
+    return badges
+
+
+def summarize_message(
+    body: str,
+    kind: str,
+    meta: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    return {
+        "headline": _extract_headline(body, kind),
+        "action": _infer_action_type(kind, body),
+        "badges": _extract_badges(body, kind, meta),
+    }
 
 
 def _clean_room(room: str) -> str:
@@ -1034,18 +1202,18 @@ class BridgeStore:
                 "SELECT COUNT(*) AS cnt FROM messages WHERE room != '__any__'"
             ).fetchone()
             total_messages = int(msg_total_row["cnt"]) if msg_total_row else 0
-            last_ts_map = {
-                row["room"]: row["created_at"]
-                for row in self._conn.execute(
-                    """
-                    SELECT m.room, m.created_at
-                    FROM messages m
-                    INNER JOIN (
-                        SELECT room, MAX(seq) AS max_seq FROM messages GROUP BY room
-                    ) latest ON m.room = latest.room AND m.seq = latest.max_seq
-                    """
-                ).fetchall()
-            }
+            recent_rows = self._conn.execute(
+                """
+                SELECT room, seq, sender, kind, body, meta_json, created_at
+                FROM messages
+                WHERE room != '__any__'
+                ORDER BY room ASC, seq ASC
+                """
+            ).fetchall()
+
+        msgs_by_room: dict[str, list[dict[str, Any]]] = {}
+        for row in recent_rows:
+            msgs_by_room.setdefault(row["room"], []).append(self._row_to_message(row))
 
         enriched_rooms: list[dict[str, Any]] = []
         open_count = 0
@@ -1054,7 +1222,9 @@ class BridgeStore:
         attention_count = 0
 
         for r in rooms:
-            last_ts = last_ts_map.get(r["room"]) or r.get("updated_at")
+            room_msgs = msgs_by_room.get(r["room"], [])
+            last_msg = room_msgs[-1] if room_msgs else None
+            last_ts = last_msg["created_at"] if last_msg else r.get("updated_at")
             health = self._compute_room_health(
                 status=r["status"],
                 peers=r["peers"],
@@ -1065,9 +1235,32 @@ class BridgeStore:
                 last_created_at=last_ts,
                 summary=r.get("summary", ""),
             )
+            recent_steps = []
+            for m in room_msgs[-6:]:
+                s = summarize_message(m["body"], m["kind"], m["meta"])
+                recent_steps.append(
+                    {
+                        "seq": m["seq"],
+                        "sender": m["sender"],
+                        "kind": m["kind"],
+                        "headline": s["headline"],
+                        "action": s["action"],
+                        "badges": s["badges"][:2],
+                        "created_at": m["created_at"],
+                    }
+                )
+            last_summary = (
+                summarize_message(last_msg["body"], last_msg["kind"], last_msg["meta"])
+                if last_msg
+                else {"headline": r.get("task") or "等待首条消息", "action": "sync", "badges": []}
+            )
+
             item = dict(r)
             item["last_message_at"] = last_ts
             item["health"] = health
+            item["avg_turn_sec"] = self._compute_avg_turn_sec(room_msgs)
+            item["last_summary"] = last_summary
+            item["recent_steps"] = recent_steps
             enriched_rooms.append(item)
 
             if r["status"] == "open":
@@ -1105,8 +1298,29 @@ class BridgeStore:
                 "SELECT status, summary, created_at, updated_at FROM rooms WHERE name = ?",
                 (snapshot["room"],),
             ).fetchone()
-        messages = snapshot["messages"]
-        last_msg = messages[-1] if messages else None
+        raw_messages = snapshot["messages"]
+        enriched_messages: list[dict[str, Any]] = []
+        prev_ts: datetime | None = None
+        for m in raw_messages:
+            cur_ts: datetime | None = None
+            try:
+                cur_ts = datetime.fromisoformat(m["created_at"])
+                if cur_ts.tzinfo is None:
+                    cur_ts = cur_ts.replace(tzinfo=timezone.utc)
+            except (TypeError, ValueError):
+                cur_ts = None
+            turn_sec: int | None = None
+            if prev_ts is not None and cur_ts is not None:
+                diff = int(round((cur_ts - prev_ts).total_seconds()))
+                if diff >= 0:
+                    turn_sec = diff
+            prev_ts = cur_ts
+            msg_item = dict(m)
+            msg_item["summary"] = summarize_message(m["body"], m["kind"], m["meta"])
+            msg_item["turn_sec"] = turn_sec
+            enriched_messages.append(msg_item)
+
+        last_msg = enriched_messages[-1] if enriched_messages else None
         summary = room_row["summary"] if room_row else ""
         health = self._compute_room_health(
             status=snapshot["room_status"],
@@ -1120,11 +1334,12 @@ class BridgeStore:
         )
         return {
             **snapshot,
+            "messages": enriched_messages,
             "summary": summary,
             "created_at": room_row["created_at"] if room_row else None,
             "updated_at": room_row["updated_at"] if room_row else None,
             "global_watchers": global_watchers,
-            "avg_turn_sec": self._compute_avg_turn_sec(messages),
+            "avg_turn_sec": self._compute_avg_turn_sec(enriched_messages),
             "health": health,
             "version": self._event_version,
         }

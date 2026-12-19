@@ -382,6 +382,28 @@ class TestHttpMcpEndpoint(unittest.TestCase):
                     detail = r_detail.json()
                     self.assertEqual(len(detail["messages"]), 2)
                     self.assertIsNotNone(detail["avg_turn_sec"])
+                    self.assertEqual(detail["messages"][0]["summary"]["action"], "build")
+                    self.assertIn("MSI", detail["messages"][1]["summary"]["headline"])
+                    self.assertIsNotNone(detail["messages"][1]["turn_sec"])
+                    self.assertEqual(len(ov["rooms"][0]["recent_steps"]), 2)
+
+                    # Verify action classifier precedence: lead sentence beats trailing peer ask, test/deploy beat .msi
+                    from antigravity_bridge.store import summarize_message
+                    self.assertEqual(
+                        summarize_message(
+                            "已通过 wixl 构建候选 App-Setup.msi 并推送至候选目录。\n请 Windows 侧执行 Defender 门禁实扫并验收。",
+                            "ask",
+                        )["action"],
+                        "build",
+                    )
+                    self.assertEqual(
+                        summarize_message("MpCmdRun.exe 扫描 App-Setup.msi: THREATS=0 RESULT=PASS", "reply")["action"],
+                        "test",
+                    )
+                    self.assertEqual(
+                        summarize_message("已将 App-Setup.msi 原子发布到公网下载入口 (HTTP 200)", "msg")["action"],
+                        "deploy",
+                    )
 
                     # Close room via UI API
                     r_close = client.post(
