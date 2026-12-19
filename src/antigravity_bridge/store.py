@@ -16,11 +16,30 @@ from typing import Any
 VALID_KINDS = {"msg", "ask", "reply", "result", "handoff", "blocker", "done"}
 PEER_IDLE_WARN_SEC = 180
 ACTIVE_WORK_WINDOW_SEC = 1200
+AUTO_ARCHIVE_GRACE_SEC = 120
 
 _CLOSING_ACK_RE = re.compile(
     r"(实测全过|全部通过|验收通过|已闭环|已收口|随时通知|随时叫我|all\s+pass|all\s+green|lgtm|looks\s+good|ready\s+to\s+close)",
     re.IGNORECASE,
 )
+_PENDING_ACTION_RE = re.compile(
+    r"([?？]|请帮忙|请排查|请修复|请处理|请回复|请确认|请验收|请复验|请实测|请测试|请检查|请核对|please\s+(?:check|verify|fix|run|confirm|reply))",
+    re.IGNORECASE,
+)
+
+
+def _is_completed_handoff(kind: str | None, body: str | None) -> bool:
+    k = (kind or "").strip().lower()
+    text = body or ""
+    if k == "done":
+        return True
+    if _PENDING_ACTION_RE.search(text):
+        return False
+    if k == "result":
+        return True
+    if k == "reply" and _CLOSING_ACK_RE.search(text):
+        return True
+    return False
 
 
 def _utc_now() -> str:
@@ -375,6 +394,7 @@ class BridgeStore:
             gcond.notify_all()
 
     async def wait_for_change(self, after_version: int, timeout_sec: float = 15.0) -> int:
+        self.auto_archive_standby_rooms()
         if self._event_version > after_version:
             return self._event_version
         gcond = self._get_global_condition()
@@ -384,7 +404,7 @@ class BridgeStore:
                     return self._event_version
                 await asyncio.wait_for(gcond.wait(), timeout=max(0.5, float(timeout_sec)))
         except asyncio.TimeoutError:
-            pass
+            self.auto_archive_standby_rooms()
         return self._event_version
 
     @staticmethod
@@ -527,12 +547,63 @@ class BridgeStore:
                 self._conn.execute("ROLLBACK")
                 raise
 
+    def auto_archive_standby_rooms(self, grace_sec: int = AUTO_ARCHIVE_GRACE_SEC) -> list[str]:
+        """Silently archive open rooms where both OS peers are idle-waiting after a completed handoff.
+
+        Does NOT insert a noisy message or wake sleeping zero-token watchers; any future message
+        to the same room automatically reopens it.
+        """
+        archived: list[str] = []
+        now = _utc_now()
+        with self._lock:
+            open_rows = self._conn.execute(
+                "SELECT name, summary, updated_at FROM rooms WHERE status = 'open' AND name != '__any__'"
+            ).fetchall()
+            if not open_rows:
+                return archived
+
+            for r in open_rows:
+                room_name = r["name"]
+                peer_rows = self._conn.execute(
+                    "SELECT peer, os, state, last_seen FROM peers WHERE room = ?",
+                    (room_name,),
+                ).fetchall()
+                peers = _enrich_peers(peer_rows)
+                waiting_os = {p["os"] for p in peers if p["live_waiting"] and p["os"] != "unknown"}
+                if len(waiting_os) < 2:
+                    continue
+
+                last_msg = self._conn.execute(
+                    "SELECT kind, body, created_at FROM messages WHERE room = ? ORDER BY seq DESC LIMIT 1",
+                    (room_name,),
+                ).fetchone()
+                if last_msg is None:
+                    continue
+                if not _is_completed_handoff(last_msg["kind"], last_msg["body"]):
+                    continue
+                age = _idle_seconds(last_msg["created_at"])
+                if age is None or age < max(0, int(grace_sec)):
+                    continue
+
+                summary = (r["summary"] or "").strip() or _extract_headline(last_msg["body"], last_msg["kind"])
+                self._conn.execute(
+                    "UPDATE rooms SET status = 'closed', summary = ?, updated_at = ? WHERE name = ?",
+                    (summary, now, room_name),
+                )
+                archived.append(room_name)
+
+            if archived:
+                self._conn.commit()
+                self._event_version += 1
+        return archived
+
     def list_rooms(
         self,
         status: str = "open",
         repo: str | None = None,
         branch: str | None = None,
     ) -> list[dict[str, Any]]:
+        self.auto_archive_standby_rooms()
         status_filter = status.strip().lower()
         if status_filter not in {"open", "closed", "all"}:
             raise ValueError("status must be 'open', 'closed', or 'all'")
@@ -638,6 +709,12 @@ class BridgeStore:
                     (clean_room,),
                 ).fetchone()
                 if existing is None:
+                    initial_status = room_status or ("closed" if clean_kind == "done" else "open")
+                    initial_summary = (
+                        room_summary.strip()
+                        if room_summary is not None
+                        else (_extract_headline(body, clean_kind) if clean_kind == "done" else "")
+                    )
                     self._conn.execute(
                         """
                         INSERT INTO rooms (name, status, repo, branch, task, description, summary, created_at, updated_at)
@@ -645,20 +722,25 @@ class BridgeStore:
                         """,
                         (
                             clean_room,
-                            room_status or "open",
+                            initial_status,
                             (repo or "").strip(),
                             (branch or "").strip(),
                             effective_task,
                             (description or effective_task).strip(),
-                            (room_summary or "").strip(),
+                            initial_summary,
                             now,
                             now,
                         ),
                     )
                 else:
-                    new_status = room_status or (
-                        "open" if existing["status"] == "closed" and clean_kind != "done" else existing["status"]
-                    )
+                    if room_status is not None:
+                        new_status = room_status
+                    elif clean_kind == "done":
+                        new_status = "closed"
+                    elif existing["status"] == "closed":
+                        new_status = "open"
+                    else:
+                        new_status = existing["status"]
                     new_repo = repo.strip() if repo and repo.strip() else existing["repo"]
                     new_branch = branch.strip() if branch and branch.strip() else existing["branch"]
                     new_task = effective_task if effective_task else existing["task"]
@@ -670,7 +752,10 @@ class BridgeStore:
                     new_summary = (
                         room_summary.strip()
                         if room_summary is not None
-                        else existing["summary"]
+                        else (
+                            existing["summary"]
+                            or (_extract_headline(body, clean_kind) if clean_kind == "done" else "")
+                        )
                     )
                     self._conn.execute(
                         """
@@ -1161,16 +1246,14 @@ class BridgeStore:
             }
         waiting_os = {p.get("os") for p in peers if p.get("live_waiting") and p.get("os") != "unknown"}
         if len(waiting_os) >= 2:
-            if last_kind in {"result", "done"} or (
-                last_kind == "reply" and bool(_CLOSING_ACK_RE.search(last_body or ""))
-            ):
+            if _is_completed_handoff(last_kind, last_body):
                 return {
                     "code": "standby",
                     "severity": "info",
-                    "label": "待命可归档",
+                    "label": "即将自动归档",
                     "detail": (
-                        f"双端已在线待命（{', '.join(waiting_peers)}），"
-                        "上轮已回执；若任务完成可直接关闭归档"
+                        f"双端已回执并在线待命（{', '.join(waiting_peers)}），"
+                        "静默 2 分钟后自动归档（有新消息自动重开）"
                     ),
                     "last_age_sec": last_age,
                 }

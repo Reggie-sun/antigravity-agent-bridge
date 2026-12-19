@@ -280,7 +280,7 @@ class TestBridgeStoreConcurrency(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(h_standby_ack["code"], "standby")
         self.assertEqual(h_standby_ack["severity"], "info")
-        self.assertEqual(h_standby_ack["label"], "待命可归档")
+        self.assertEqual(h_standby_ack["label"], "即将自动归档")
 
         h_standby_result = self.store._compute_room_health(
             status="open",
@@ -315,6 +315,54 @@ class TestBridgeStoreConcurrency(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(h_deadlock["code"], "mutual_wait")
         self.assertEqual(h_deadlock["severity"], "warn")
         self.assertEqual(h_deadlock["label"], "双端互等")
+
+    async def test_auto_archive_completed_standby_and_reopen(self) -> None:
+        from datetime import datetime, timedelta, timezone
+
+        now = datetime.now(timezone.utc)
+        ts = lambda sec_ago: (now - timedelta(seconds=sec_ago)).isoformat(timespec="milliseconds")
+
+        # 1) Posting kind="done" closes the room immediately without human confirmation
+        await self.store.post_message(room="auto-done:main", sender="linux", body="全部验证通过并收口", kind="done")
+        r_done = next(r for r in self.store.list_rooms(status="all") if r["room"] == "auto-done:main")
+        self.assertEqual(r_done["status"], "closed")
+
+        # 2) Dual-waiting completed room auto-archives silently after grace window (no extra message)
+        await self.store.post_message(room="auto-ack:main", sender="linux", body="双端开发与验收已完成。", kind="result")
+        await self.store.post_message(
+            room="auto-ack:main",
+            sender="win",
+            body="收到！太棒了，双端实测全过，后续随时通知我。",
+            kind="reply",
+        )
+        # Simulate both sides actively waiting in zero-token standby and last message 180s old
+        with self.store._lock:
+            self.store._conn.execute("UPDATE peers SET state='waiting', last_seen=? WHERE room='auto-ack:main'", (ts(5),))
+            self.store._conn.execute("UPDATE messages SET created_at=? WHERE room='auto-ack:main' AND seq=2", (ts(180),))
+            self.store._conn.commit()
+
+        # Also create a real deadlock room (ask + question mark) that must NOT auto-archive
+        await self.store.post_message(room="real-deadlock:main", sender="linux", body="请复验这个接口？", kind="ask")
+        await self.store.post_message(room="real-deadlock:main", sender="win", body="请帮我确认参数？", kind="reply")
+        with self.store._lock:
+            self.store._conn.execute("UPDATE peers SET state='waiting', last_seen=? WHERE room='real-deadlock:main'", (ts(5),))
+            self.store._conn.execute("UPDATE messages SET created_at=? WHERE room='real-deadlock:main' AND seq=2", (ts(180),))
+            self.store._conn.commit()
+
+        archived = self.store.auto_archive_standby_rooms(grace_sec=120)
+        self.assertEqual(archived, ["auto-ack:main"])
+
+        rooms_by_name = {r["room"]: r for r in self.store.list_rooms(status="all")}
+        self.assertEqual(rooms_by_name["auto-ack:main"]["status"], "closed")
+        # Must NOT append a noisy 3rd message (which would wake sleeping watchers and burn tokens)
+        self.assertEqual(rooms_by_name["auto-ack:main"]["latest_seq"], 2)
+        self.assertEqual(rooms_by_name["real-deadlock:main"]["status"], "open")
+
+        # 3) Future message automatically reopens the auto-archived room
+        await self.store.post_message(room="auto-ack:main", sender="linux", body="顺手补一个小优化", kind="ask")
+        reopened = next(r for r in self.store.list_rooms(status="open") if r["room"] == "auto-ack:main")
+        self.assertEqual(reopened["status"], "open")
+        self.assertEqual(reopened["latest_seq"], 3)
 
 
 class TestHttpMcpEndpoint(unittest.TestCase):
