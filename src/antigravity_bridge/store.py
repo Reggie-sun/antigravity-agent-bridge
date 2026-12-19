@@ -107,14 +107,24 @@ def _match_primary_action(text: str) -> str | None:
     return None
 
 
+_REAL_ALERT_RE = re.compile(
+    r"(?:error_virus|result\s*=\s*fail|threats\s*=\s*[1-9]\d*|http\s+(?:401|403|500|502|503|504)\b|"
+    r"被拦截|拦截了|检出病毒|检出误报|触发拦截|阻塞告警|报告阻塞|阻塞发版)",
+    re.IGNORECASE,
+)
+
+
 def _infer_action_type(kind: str, body: str) -> str:
     low = body.lower()
     if kind == "done" or "room closed" in low or "闭环完成" in low or "全部完成" in low:
         return "done"
-    if kind == "blocker" or any(k in low for k in ("病毒", "拦截", "blocker", "error_virus", "result=fail", "503", "401")):
+    if kind == "blocker":
         return "alert"
 
     lead = _extract_headline(body, kind).lower()
+    if _REAL_ALERT_RE.search(lead) or (kind != "ask" and _REAL_ALERT_RE.search(body)):
+        return "alert"
+
     lead_action = _match_primary_action(lead)
     if lead_action is not None:
         return lead_action
@@ -190,7 +200,7 @@ def _extract_badges(body: str, kind: str, meta: dict[str, Any] | None = None) ->
         add("THREATS=0", "ok")
     if "result=pass" in low or re.search(r"\bpass\b", low) or "全部通过" in body or "校验通过" in body:
         add("PASS", "ok")
-    elif "result=fail" in low or "拦截" in body or kind == "blocker":
+    elif kind == "blocker" or (kind != "ask" and bool(_REAL_ALERT_RE.search(body))):
         add("ALERT", "danger")
     elif kind == "done":
         add("DONE", "ok")

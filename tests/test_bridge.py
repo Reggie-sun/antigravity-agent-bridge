@@ -577,6 +577,18 @@ class TestHttpMcpEndpoint(unittest.TestCase):
                         summarize_message("已将 App-Setup.msi 原子发布到公网下载入口 (HTTP 200)", "msg")["action"],
                         "deploy",
                     )
+                    # Checklist mentioning 杀软拦截隐患 or SHA-256 containing 401/503 must NOT falsely trigger alert
+                    self.assertEqual(
+                        summarize_message(
+                            "请同步实测安装包（sha256: 43f1401503abc），检查是否有杀软拦截隐患。",
+                            "ask",
+                        )["action"],
+                        "test",
+                    )
+                    self.assertEqual(
+                        summarize_message("MpCmdRun 检出误报阻塞发版（RESULT=FAIL）", "reply")["action"],
+                        "alert",
+                    )
 
                     # Close room via UI API
                     r_close = client.post(
