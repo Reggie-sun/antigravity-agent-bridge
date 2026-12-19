@@ -1,6 +1,8 @@
 "use strict";
 
 (() => {
+  const ACTIVE_WORK_WINDOW_SEC = 1200;
+
   const state = {
     view: "overview", // "overview" | "stage"
     fleetFilter: "open", // "open" | "attention" | "closed" | "all"
@@ -324,16 +326,19 @@
         ? "var(--danger-fg)"
         : charState === "pending"
           ? "var(--warn-fg)"
-          : charState === "waiting" || charState === "working" || charState === "done"
-            ? accent
-            : "var(--fg-muted)";
+          : charState === "busy"
+            ? "var(--linux-fg)"
+            : charState === "waiting" || charState === "working" || charState === "done"
+              ? accent
+              : "var(--fg-muted)";
 
     let eyesSvg = "";
-    if (charState === "working") {
+    if (charState === "working" || charState === "busy") {
+      const eyeColor = charState === "busy" ? "var(--linux-fg)" : accent;
       eyesSvg = `
-        <rect x="64" y="39" width="8" height="7" rx="3" fill="${accent}" />
-        <rect x="80" y="39" width="8" height="7" rx="3" fill="${accent}" />
-        <path d="M68 51h16" stroke="${accent}" stroke-width="1.8" stroke-linecap="round" opacity="0.7" />
+        <rect x="64" y="39" width="8" height="7" rx="3" fill="${eyeColor}" />
+        <rect x="80" y="39" width="8" height="7" rx="3" fill="${eyeColor}" />
+        <path d="M68 51h16" stroke="${eyeColor}" stroke-width="1.8" stroke-linecap="round" opacity="0.7" />
       `;
     } else if (charState === "waiting") {
       eyesSvg = `
@@ -399,10 +404,10 @@
 
     // Workstation monitor screen content
     const screenContent =
-      charState === "working"
+      charState === "working" || charState === "busy"
         ? `<g class="code-bars-anim">
-             <rect x="28" y="96" width="18" height="2.4" rx="1" fill="${accent}" />
-             <rect x="28" y="101" width="26" height="2.4" rx="1" fill="${accent}" opacity="0.65" />
+             <rect x="28" y="96" width="18" height="2.4" rx="1" fill="${charState === "busy" ? "var(--linux-fg)" : accent}" />
+             <rect x="28" y="101" width="26" height="2.4" rx="1" fill="${charState === "busy" ? "var(--linux-fg)" : accent}" opacity="0.65" />
              <rect x="28" y="106" width="14" height="2.4" rx="1" fill="var(--fg-muted)" />
            </g>`
         : `<rect x="28" y="101" width="20" height="2.2" rx="1" fill="${stateColor}" opacity="0.45" />`;
@@ -573,6 +578,9 @@
       };
     }
 
+    const globalWatchers = Array.isArray(detail.global_watchers) ? detail.global_watchers : [];
+    const peerGlobalWatching = peer && globalWatchers.includes(peer.peer);
+
     if (peer && peer.live_waiting) {
       return {
         charState: "waiting",
@@ -585,31 +593,60 @@
       };
     }
 
-    // If the OTHER side sent the latest ask/msg and this side is active/working
     const otherSentLatest =
       lastGlobalMsg &&
       inferRole(lastGlobalMsg.sender) !== (osKey === "windows" ? "win" : "linux") &&
       lastGlobalMsg.kind !== "done";
 
-    if (peer && (peer.idle_sec === null || peer.idle_sec <= 600)) {
+    if (peerGlobalWatching) {
       return {
-        charState: "working",
-        label: `执行中 · ${formatRelativeSec(peer.idle_sec)}`,
+        charState: "waiting",
+        label: `全局守望 · ${formatRelativeSec(peer.idle_sec)}`,
         bubble: otherSentLatest
-          ? `正在响应 #${lastGlobalMsg.seq}：${lastGlobalMsg.summary?.headline || ""}`
-          : lastOwnMsg?.summary?.headline || peer.task || "正在执行本地任务…",
+          ? `待读取 #${lastGlobalMsg.seq}：${lastGlobalMsg.summary?.headline || ""}`
+          : lastOwnMsg
+            ? `已发 #${lastOwnMsg.seq}：${lastOwnMsg.summary?.headline || ""}`
+            : "已开启 --any-room 全局零 Token 守望…",
         badges: (otherSentLatest ? lastGlobalMsg?.summary?.badges : lastOwnMsg?.summary?.badges) || [],
-        sub: `${peer.peer}${peer.branch ? " · " + peer.branch : ""}`,
+        sub: `${peer.peer} · --any-room 守望中`,
       };
     }
 
     if (otherSentLatest) {
+      if (!peer) {
+        return {
+          charState: "pending",
+          label: "待响应",
+          bubble: `待处理 #${lastGlobalMsg.seq}：${lastGlobalMsg.summary?.headline || ""}`,
+          badges: lastGlobalMsg.summary?.badges || [],
+          sub: "尚未在此房间登记",
+        };
+      }
+      if (peer.idle_sec === null || peer.idle_sec < ACTIVE_WORK_WINDOW_SEC) {
+        return {
+          charState: "busy",
+          label: `可能执行中 · ${formatRelativeSec(peer.idle_sec)}`,
+          bubble: `可能正在处理 #${lastGlobalMsg.seq}：${lastGlobalMsg.summary?.headline || ""}`,
+          badges: lastGlobalMsg.summary?.badges || [],
+          sub: `${peer.peer} · 未挂守望，可能在跑任务`,
+        };
+      }
       return {
-        charState: peer ? "working" : "pending",
-        label: peer ? `上次活跃 ${formatRelativeSec(peer.idle_sec)}` : "待响应",
-        bubble: `待处理 #${lastGlobalMsg.seq}：${lastGlobalMsg.summary?.headline || ""}`,
+        charState: "pending",
+        label: `未监听 · ${formatRelativeSec(peer.idle_sec)}`,
+        bubble: `待唤醒 #${lastGlobalMsg.seq}：${lastGlobalMsg.summary?.headline || ""}`,
         badges: lastGlobalMsg.summary?.badges || [],
-        sub: peer ? `${peer.peer} · 无活跃守望` : "尚未在此房间登记",
+        sub: `${peer.peer} · 无活跃守望，需唤醒`,
+      };
+    }
+
+    if (peer && (peer.idle_sec === null || peer.idle_sec <= 300)) {
+      return {
+        charState: "working",
+        label: `活跃中 · ${formatRelativeSec(peer.idle_sec)}`,
+        bubble: lastOwnMsg?.summary?.headline || peer.task || "正在执行本地任务…",
+        badges: lastOwnMsg?.summary?.badges || [],
+        sub: `${peer.peer}${peer.branch ? " · " + peer.branch : ""}`,
       };
     }
 
@@ -644,11 +681,12 @@
 
   function sortRoomsByPriority(rooms) {
     const rank = (r) => {
-      if (r.status === "closed") return 3;
+      if (r.status === "closed") return 4;
       const sev = r.health?.severity;
       if (sev === "danger") return 0;
       if (sev === "warn") return 1;
-      return 2;
+      if (sev === "info") return 2;
+      return 3;
     };
     return [...rooms].sort((a, b) => {
       const dr = rank(a) - rank(b);
@@ -882,6 +920,11 @@
       };
     }
 
+    const globalWatchers = Array.isArray(state.overview?.global_watchers)
+      ? state.overview.global_watchers
+      : [];
+    const peerGlobalWatching = peer && globalWatchers.includes(peer.peer);
+
     if (peer && peer.live_waiting) {
       return {
         joined: true,
@@ -893,21 +936,46 @@
 
     const otherSentLatest = lastRole && lastRole !== roleKey && room.last_kind !== "done";
 
-    if (peer && (peer.idle_sec === null || peer.idle_sec <= 600)) {
+    if (peerGlobalWatching) {
       return {
         joined: true,
-        charState: "working",
+        charState: "waiting",
         peerLabel,
-        stateText: `执行中 · ${formatRelativeSec(peer.idle_sec)}`,
+        stateText: "全局守望",
       };
     }
 
     if (otherSentLatest) {
+      if (!joined) {
+        return {
+          joined: false,
+          charState: "pending",
+          peerLabel,
+          stateText: "待响应",
+        };
+      }
+      if (peer.idle_sec === null || peer.idle_sec < ACTIVE_WORK_WINDOW_SEC) {
+        return {
+          joined: true,
+          charState: "busy",
+          peerLabel,
+          stateText: `可能忙 · ${formatRelativeSec(peer.idle_sec)}`,
+        };
+      }
       return {
-        joined,
-        charState: joined ? "working" : "pending",
+        joined: true,
+        charState: "pending",
         peerLabel,
-        stateText: joined ? `上次 ${formatRelativeSec(peer.idle_sec)}` : "待响应",
+        stateText: `未监听 · ${formatRelativeSec(peer.idle_sec)}`,
+      };
+    }
+
+    if (peer && (peer.idle_sec === null || peer.idle_sec <= 300)) {
+      return {
+        joined: true,
+        charState: "working",
+        peerLabel,
+        stateText: `活跃 · ${formatRelativeSec(peer.idle_sec)}`,
       };
     }
 
@@ -937,15 +1005,18 @@
         ? "var(--danger-fg)"
         : charState === "pending"
           ? "var(--warn-fg)"
-          : charState === "done"
-            ? "var(--ok-fg)"
-            : charState === "working" || charState === "waiting"
-              ? accent
-              : "var(--fg-muted)";
+          : charState === "busy"
+            ? "var(--linux-fg)"
+            : charState === "done"
+              ? "var(--ok-fg)"
+              : charState === "working" || charState === "waiting"
+                ? accent
+                : "var(--fg-muted)";
 
     let eyes = `<path d="M18 22h5M27 22h5" stroke="var(--fg-muted)" stroke-width="1.8" stroke-linecap="round" />`;
-    if (charState === "working") {
-      eyes = `<rect x="18" y="19.5" width="4.5" height="4.5" rx="1.6" fill="${accent}" /><rect x="27.5" y="19.5" width="4.5" height="4.5" rx="1.6" fill="${accent}" />`;
+    if (charState === "working" || charState === "busy") {
+      const eyeColor = charState === "busy" ? "var(--linux-fg)" : accent;
+      eyes = `<rect x="18" y="19.5" width="4.5" height="4.5" rx="1.6" fill="${eyeColor}" /><rect x="27.5" y="19.5" width="4.5" height="4.5" rx="1.6" fill="${eyeColor}" />`;
     } else if (charState === "waiting") {
       eyes = `<circle cx="20.2" cy="21.8" r="2.2" fill="${accent}" /><circle cx="29.8" cy="21.8" r="2.2" fill="${accent}" />`;
     } else if (charState === "pending") {

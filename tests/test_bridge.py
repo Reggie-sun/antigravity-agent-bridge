@@ -193,6 +193,77 @@ class TestBridgeStoreConcurrency(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(target["peers"][0]["state"], "waiting")
         self.assertTrue(target["peers"][0]["live_waiting"])
 
+    def test_room_health_busy_vs_idle_states(self) -> None:
+        from datetime import datetime, timedelta, timezone
+
+        now = datetime.now(timezone.utc)
+        ts = lambda sec_ago: (now - timedelta(seconds=sec_ago)).isoformat(timespec="milliseconds")
+
+        # 1) Peer active 11m ago (<20m) and handoff sent 5m ago without watcher -> peer_busy (info, not warn)
+        h_busy = self.store._compute_room_health(
+            status="open",
+            peers=[
+                {"peer": "win", "os": "windows", "idle_sec": 30, "live_waiting": True},
+                {"peer": "linux", "os": "linux", "idle_sec": 660, "live_waiting": False},
+            ],
+            waiting_peers=["win"],
+            global_watchers=["win"],
+            last_sender="win",
+            last_kind="handoff",
+            last_created_at=ts(300),
+        )
+        self.assertEqual(h_busy["code"], "peer_busy")
+        self.assertEqual(h_busy["severity"], "info")
+        self.assertEqual(h_busy["label"], "可能执行中")
+
+        # 2) Peer silent >= 20m (1500s) -> peer_idle (warn)
+        h_stale = self.store._compute_room_health(
+            status="open",
+            peers=[
+                {"peer": "win", "os": "windows", "idle_sec": 30, "live_waiting": True},
+                {"peer": "linux", "os": "linux", "idle_sec": 1500, "live_waiting": False},
+            ],
+            waiting_peers=["win"],
+            global_watchers=["win"],
+            last_sender="win",
+            last_kind="handoff",
+            last_created_at=ts(300),
+        )
+        self.assertEqual(h_stale["code"], "peer_idle")
+        self.assertEqual(h_stale["severity"], "warn")
+        self.assertIn("无心跳", h_stale["detail"])
+
+        # 3) Peer never joined room >= 3m -> peer_idle (warn)
+        h_unjoined = self.store._compute_room_health(
+            status="open",
+            peers=[{"peer": "win", "os": "windows", "idle_sec": 20, "live_waiting": True}],
+            waiting_peers=["win"],
+            global_watchers=["win"],
+            last_sender="win",
+            last_kind="ask",
+            last_created_at=ts(240),
+        )
+        self.assertEqual(h_unjoined["code"], "peer_idle")
+        self.assertEqual(h_unjoined["severity"], "warn")
+        self.assertIn("尚未加入", h_unjoined["detail"])
+
+        # 4) Global watcher covers non-sender peer -> flowing (ok)
+        h_global = self.store._compute_room_health(
+            status="open",
+            peers=[
+                {"peer": "win", "os": "windows", "idle_sec": 30, "live_waiting": False},
+                {"peer": "linux", "os": "linux", "idle_sec": 660, "live_waiting": False},
+            ],
+            waiting_peers=[],
+            global_watchers=["win", "linux"],
+            last_sender="win",
+            last_kind="handoff",
+            last_created_at=ts(300),
+        )
+        self.assertEqual(h_global["code"], "flowing")
+        self.assertEqual(h_global["severity"], "ok")
+        self.assertIn("全局守望", h_global["detail"])
+
 
 class TestHttpMcpEndpoint(unittest.TestCase):
     def test_streamable_http_mcp_and_health(self) -> None:

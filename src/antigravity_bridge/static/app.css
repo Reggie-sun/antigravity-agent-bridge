@@ -623,6 +623,12 @@ button:disabled {
   border-color: var(--ok-border);
 }
 
+.health-badge[data-severity="info"] {
+  color: var(--linux-fg);
+  background: var(--linux-bg);
+  border-color: var(--linux-border);
+}
+
 .health-badge[data-severity="warn"] {
   color: var(--warn-fg);
   background: var(--warn-bg);
@@ -873,6 +879,10 @@ button:disabled {
 .agent-station[data-state="waiting"] .station-state-label,
 .agent-station[data-state="working"] .station-state-label {
   color: var(--ok-fg);
+}
+
+.agent-station[data-state="busy"] .station-state-label {
+  color: var(--linux-fg);
 }
 
 .agent-station[data-state="pending"] .station-state-label {
@@ -1180,6 +1190,10 @@ button:disabled {
   border-color: var(--ok-border);
 }
 
+.flow-ghost-node[data-severity="info"] {
+  border-color: var(--linux-border);
+}
+
 .flow-ghost-node[data-severity="warn"] {
   border-color: var(--warn-border);
 }
@@ -1429,6 +1443,10 @@ button:disabled {
   border-color: var(--warn-border);
 }
 
+.mission-card[data-severity="info"] {
+  border-color: var(--linux-border);
+}
+
 .mission-card[data-status="closed"] {
   opacity: 0.85;
 }
@@ -1571,6 +1589,11 @@ button:disabled {
 .mini-agent[data-state="waiting"] .mini-agent-state,
 .mini-agent[data-state="done"] .mini-agent-state {
   color: var(--ok-fg);
+  font-weight: 600;
+}
+
+.mini-agent[data-state="busy"] .mini-agent-state {
+  color: var(--linux-fg);
   font-weight: 600;
 }
 
@@ -2019,7 +2042,7 @@ button:disabled {
   }
 
   .flow-node {
-    width: 212px;
+    width: 228px;
   }
 
   .flow-connector {

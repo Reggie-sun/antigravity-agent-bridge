@@ -14,6 +14,8 @@ from typing import Any
 
 
 VALID_KINDS = {"msg", "ask", "reply", "result", "handoff", "blocker", "done"}
+PEER_IDLE_WARN_SEC = 180
+ACTIVE_WORK_WINDOW_SEC = 1200
 
 
 def _utc_now() -> str:
@@ -1168,13 +1170,48 @@ class BridgeStore:
             and not non_sender_waiting
             and not non_sender_global
             and last_age is not None
-            and last_age >= 180
+            and last_age >= PEER_IDLE_WARN_SEC
         ):
+            sender_os = _infer_os(last_sender)
+            other_peers = [
+                p
+                for p in peers
+                if p.get("peer") != last_sender
+                and (sender_os == "unknown" or p.get("os") != sender_os)
+                and p.get("idle_sec") is not None
+            ]
+            if not other_peers and sender_os == "unknown":
+                other_peers = [p for p in peers if p.get("peer") != last_sender and p.get("idle_sec") is not None]
+            freshest_peer = min(other_peers, key=lambda p: p["idle_sec"]) if other_peers else None
+            freshest_idle = freshest_peer["idle_sec"] if freshest_peer else None
+            if (
+                freshest_peer is not None
+                and freshest_idle is not None
+                and freshest_idle < ACTIVE_WORK_WINDOW_SEC
+                and last_age < ACTIVE_WORK_WINDOW_SEC
+            ):
+                return {
+                    "code": "peer_busy",
+                    "severity": "info",
+                    "label": "可能执行中",
+                    "detail": (
+                        f"对端 {freshest_peer['peer']} {self._format_duration_short(freshest_idle)} 前活跃"
+                        "（未挂守望，可能在跑任务）"
+                    ),
+                    "last_age_sec": last_age,
+                }
+            if freshest_peer is None:
+                detail = f"{last_sender} 发出后已过 {self._format_duration_short(last_age)}，对端尚未加入"
+            else:
+                detail = (
+                    f"{last_sender} 发出后已过 {self._format_duration_short(last_age)}，"
+                    f"对端已 {self._format_duration_short(freshest_idle)} 无心跳"
+                )
             return {
                 "code": "peer_idle",
                 "severity": "warn",
                 "label": "对端未在监听",
-                "detail": f"{last_sender} 发出后已过 {self._format_duration_short(last_age)}，对端无在线守望",
+                "detail": detail,
                 "last_age_sec": last_age,
             }
         if waiting_peers:
@@ -1183,6 +1220,14 @@ class BridgeStore:
                 "severity": "ok",
                 "label": "协同运行中",
                 "detail": f"在线守望：{', '.join(waiting_peers)}",
+                "last_age_sec": last_age,
+            }
+        if non_sender_global:
+            return {
+                "code": "flowing",
+                "severity": "ok",
+                "label": "协同运行中",
+                "detail": f"全局守望：{', '.join(non_sender_global)}",
                 "last_age_sec": last_age,
             }
         return {
