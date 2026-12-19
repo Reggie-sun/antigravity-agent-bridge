@@ -348,7 +348,8 @@ def build_app(
         description=(
             "Automatically recommend the best agent/CLI (Codex, Antigravity, or Claude) for a task "
             "based on task fitness (backend/refactor/test -> Codex, frontend/ui/browser/orchestrate -> "
-            "Antigravity, review/architecture/docs -> Claude), live remaining quota, and burn-before-reset urgency."
+            "Antigravity, review/architecture/docs -> Claude), live remaining quota, burn-before-reset urgency, "
+            "and per-OS available CLI configuration (BRIDGE_OS_PLATFORMS)."
         ),
     )
     async def bridge_recommend_agent(
@@ -362,6 +363,7 @@ def build_app(
             task_type=task_type,
             target_os=target_os,
             snapshots=snap["platforms"],
+            os_platforms=quotas.os_platforms,
         )
 
     @mcp.custom_route("/health", methods=["GET"])
@@ -496,6 +498,7 @@ def build_app(
             task_type=task_type,
             target_os=target_os,
             snapshots=snap["platforms"],
+            os_platforms=quotas.os_platforms,
         )
         return JSONResponse(rec, headers={"Cache-Control": "no-store"})
 
@@ -519,6 +522,7 @@ def build_app(
             task_type=task_type,
             target_os=target_os,
             snapshots=snap["platforms"],
+            os_platforms=quotas.os_platforms,
         )
         body = (
             f"[智能派单 → `{rec['recommended_sender']}` | {rec['task_type_label']}]\n"

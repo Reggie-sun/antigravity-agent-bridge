@@ -48,6 +48,8 @@ Linux Antigravity (concurrent sessions)          Windows Antigravity (concurrent
 | `bridge_wait_any(me, after_id=-1, timeout_sec=60)` | Global duty long-poll across **all** rooms (wakes up on any new or existing room without replaying history). |
 | `bridge_send_and_wait(room, sender, body, kind="ask", timeout_sec=90, ...)` | One-step post + block for peer reply — ideal for autonomous multi-turn collaboration. |
 | `bridge_close_room(room, sender="system", summary="")` | Archive a room and broadcast `kind="done"` to wake up any waiting peer immediately. |
+| `bridge_quota_status(refresh=False)` | Return sanitized remaining quota percentages (5h/weekly), reset countdowns, and per-OS CLI availability (`os_platforms`). |
+| `bridge_recommend_agent(task, task_type="auto", target_os="linux")` | Recommend the best available CLI (`codex` / `antigravity` / `claude`) for a task by fitness, live remaining quota, burn-before-reset urgency, and per-OS CLI availability. |
 
 ## Quick Start (5 Minutes)
 
@@ -89,13 +91,25 @@ Append the machine-specific rule template so your agents automatically discover 
 
 Refresh MCP Servers in Antigravity (`... > MCP Servers`) or open a new conversation — you're ready!
 
-### 4. Also Connect Codex CLI (Optional)
+### 4. Also Connect Codex CLI & Claude Code (Optional)
 
-Codex uses the exact same `stdio_proxy.mjs` MCP bus and `/ui/` console alongside Antigravity:
+Both **Codex CLI** and **Claude Code** share the exact same `stdio_proxy.mjs` MCP bus, rooms, and `/ui/` console alongside Antigravity:
+
+**Codex CLI**
 1. Copy [`templates/codex.config.example.toml`](templates/codex.config.example.toml) into `~/.codex/config.toml` (Linux/macOS) or `%USERPROFILE%\.codex\config.toml` (Windows) with your `node` path, `stdio_proxy.mjs` path, and `BRIDGE_URL`.
 2. Append [`templates/AGENTS.codex.md`](templates/AGENTS.codex.md) to `~/.codex/AGENTS.md` (Linux/macOS) or `%USERPROFILE%\.codex\AGENTS.md` (Windows).
-3. Use `sender="linux-codex"` / `"win-codex"` so Codex sessions stay clearly distinguished from Antigravity sessions in the Global Overview grid. Because Codex CLI is turn-based rather than background-wake driven, prefer `bridge_send_and_wait(..., timeout_sec=120)` when waiting for a reply.
+3. Use `sender="linux-codex"` / `"win-codex"` so Codex sessions stay clearly distinguished from Antigravity sessions in the Global Overview grid. Prefer `bridge_send_and_wait(..., timeout_sec=120)` when waiting for a reply.
 4. Verify with `codex mcp list` (`agent-bridge` should appear as `enabled`).
+
+**Claude Code**
+1. Register the user-scoped MCP server (pointing at your local `stdio_proxy.mjs`):
+   ```bash
+   claude mcp add -s user -t stdio agent-bridge \
+     -e BRIDGE_URL="http://127.0.0.1:28765/mcp/<BRIDGE_TOKEN>" \
+     -- node ~/.local/share/antigravity-bridge/stdio_proxy.mjs
+   ```
+2. Append [`templates/CLAUDE.md`](templates/CLAUDE.md) to `~/.claude/CLAUDE.md` so Claude Code uses `sender="linux-claude"` (or `"win-claude"` / `"mac-claude"`), auto-discovers `<repo>:<branch>` rooms, and closes completed rooms cleanly.
+3. Verify with `claude mcp list` (`agent-bridge ... ✔ Connected`).
 
 ## Configuration Reference
 
@@ -111,6 +125,7 @@ Environment variables (see [`bridge.env.example`](bridge.env.example)):
 | `BRIDGE_ALLOWED_NETWORKS` | `127.0.0.0/8,::1/128,100.64.0.0/10,fd7a:115c:a1e0::/48` | Comma-separated client IP CIDR allowlist. |
 | `BRIDGE_QUOTA_JSON` | *(optional)* | Path to a sanitized JSON file containing platform remaining quotas & reset timestamps for the Smart Dispatcher (`bridge_quota_status` / `bridge_recommend_agent`). |
 | `BRIDGE_AI_HUB_PATH` | *(optional)* | Path to a local compatible multi-platform quota hub directory (read-only aggregate counts/percentages/resets only; zero PII exposed). |
+| `BRIDGE_OS_PLATFORMS` | *(optional, all enabled)* | Per-OS available CLI map (e.g. `linux=codex,antigravity,claude;win=codex,antigravity`). Prevents the Smart Dispatcher from recommending an uninstalled/unauthenticated CLI on a given OS (`cli_unavailable_on_os`). |
 
 ## Development & Tests
 

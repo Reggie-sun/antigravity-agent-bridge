@@ -1449,18 +1449,22 @@
     const candsHtml = rec.candidates
       .map((c) => {
         const isWinner = c.platform === rec.recommended_platform;
+        const flags = c.flags || [];
+        const unavailOnOs = flags.includes("cli_unavailable_on_os");
         const pctLabel =
           c.effective_pct !== null && c.effective_pct !== undefined ? `${Math.round(c.effective_pct)}%` : "未知";
         const resetLabel = c.reset_note || (c.weekly_countdown ? `周重置 ${c.weekly_countdown} 后` : "-");
         const tags = [];
-        if ((c.flags || []).includes("burn_before_reset")) tags.push("快重置");
-        if ((c.flags || []).includes("tight_quota")) tags.push("额度紧");
-        if ((c.flags || []).includes("low_quota")) tags.push("低额度");
+        if (unavailOnOs) tags.push("该系统未接入");
+        if (flags.includes("burn_before_reset")) tags.push("快重置");
+        if (flags.includes("tight_quota")) tags.push("额度紧");
+        if (flags.includes("low_quota")) tags.push("低额度");
         const tagSuffix = tags.length ? ` · ${tags.join("/")}` : "";
+        const scoreText = c.eligible ? Number(c.score).toFixed(2) : unavailOnOs ? "该系统未接入" : "不可用";
         return `<div class="dispatch-cand" data-winner="${isWinner}" data-eligible="${Boolean(c.eligible)}">
           <div class="dispatch-cand-top">
             <span>${escapeHtml(c.label)} (${escapeHtml(c.sender)})</span>
-            <span>${c.eligible ? Number(c.score).toFixed(2) : "不可用"}</span>
+            <span>${escapeHtml(scoreText)}</span>
           </div>
           <span>适配 ${Math.round(c.fitness * 100)}% · 额度系数×${Number(c.health_factor).toFixed(2)} (${escapeHtml(pctLabel)}) · 重置×${Number(c.reset_bonus).toFixed(2)}</span>
           <span>${escapeHtml(resetLabel + tagSuffix)}</span>

@@ -748,6 +748,74 @@ class TestSmartRouter(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_per_os_available_cli_filtering(self) -> None:
+        import json
+        from datetime import datetime, timedelta, timezone
+        from antigravity_bridge.router import QuotaProvider, parse_os_platforms, recommend_agent
+
+        parsed = parse_os_platforms("linux=codex,antigravity,claude;windows=gpt,antigravity")
+        self.assertEqual(parsed["linux"], {"codex", "antigravity", "claude"})
+        self.assertEqual(parsed["win"], {"codex", "antigravity"})
+
+        now = datetime.now(timezone.utc)
+        snaps = [
+            {"platform": "codex", "service_running": True, "available_accounts": 1, "total_accounts": 2, "five_hour_pct": 80.0, "weekly_pct": 80.0, "weekly_reset_at": (now + timedelta(days=5)).isoformat()},
+            {"platform": "antigravity", "service_running": True, "available_accounts": 1, "total_accounts": 2, "five_hour_pct": 80.0, "weekly_pct": 80.0, "weekly_reset_at": (now + timedelta(days=5)).isoformat()},
+            {"platform": "claude", "service_running": True, "available_accounts": 1, "total_accounts": 2, "five_hour_pct": 100.0, "weekly_pct": 100.0, "weekly_reset_at": (now + timedelta(days=5)).isoformat()},
+        ]
+
+        # Same code-review task on Linux picks Claude; on Windows skips Claude (cli_unavailable_on_os)
+        rec_linux = recommend_agent(task="代码审查与安全审计", target_os="linux", snapshots=snaps, os_platforms=parsed, now=now)
+        self.assertEqual(rec_linux["recommended_platform"], "claude")
+        self.assertEqual(rec_linux["recommended_sender"], "linux-claude")
+
+        rec_win = recommend_agent(task="代码审查与安全审计", target_os="win", snapshots=snaps, os_platforms=parsed, now=now)
+        self.assertNotEqual(rec_win["recommended_platform"], "claude")
+        self.assertIn(rec_win["recommended_sender"], {"win-codex", "win"})
+        claude_cand = next(c for c in rec_win["candidates"] if c["platform"] == "claude")
+        self.assertFalse(claude_cand["eligible"])
+        self.assertEqual(claude_cand["score"], 0.0)
+        self.assertIn("cli_unavailable_on_os", claude_cand["flags"])
+
+        # End-to-end HTTP endpoint check with os_platforms
+        token = "testtoken_0123456789abcdef"
+        with tempfile.TemporaryDirectory() as tmpdir:
+            qfile = Path(tmpdir) / "quota.json"
+            qfile.write_text(json.dumps({"platforms": snaps}), encoding="utf-8")
+            qp = QuotaProvider(json_path=str(qfile), os_platforms=parsed, ttl_sec=60)
+            qp.get_snapshot(wait_if_empty=True)
+            app, store = build_app(
+                db_path=Path(tmpdir) / "bridge.db",
+                token=token,
+                allowed_hosts=["testserver", "testserver:*", "127.0.0.1:*"],
+                quota_provider=qp,
+            )
+            try:
+                with TestClient(app, client=("127.0.0.1", 50000)) as client:
+                    q_resp = client.get("/api/quota").json()
+                    self.assertEqual(q_resp["os_platforms"]["win"], ["antigravity", "codex"])
+                    self.assertEqual(q_resp["os_platforms"]["linux"], ["antigravity", "claude", "codex"])
+
+                    r_linux = client.post(
+                        "/api/dispatch/recommend",
+                        headers={"X-Bridge-UI": "1"},
+                        json={"task": "对 PR diff 做架构审查", "target_os": "linux"},
+                    )
+                    self.assertEqual(r_linux.status_code, 200)
+                    self.assertEqual(r_linux.json()["recommended_sender"], "linux-claude")
+
+                    r_win = client.post(
+                        "/api/dispatch/recommend",
+                        headers={"X-Bridge-UI": "1"},
+                        json={"task": "对 PR diff 做架构审查", "target_os": "win"},
+                    )
+                    self.assertEqual(r_win.status_code, 200)
+                    self.assertNotEqual(r_win.json()["recommended_platform"], "claude")
+                    win_claude = next(c for c in r_win.json()["candidates"] if c["platform"] == "claude")
+                    self.assertIn("cli_unavailable_on_os", win_claude["flags"])
+            finally:
+                store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

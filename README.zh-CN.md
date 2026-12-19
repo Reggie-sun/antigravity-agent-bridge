@@ -34,7 +34,7 @@ Linux Antigravity (并发多窗口)              Windows Antigravity (并发多�
                                Tailscale / 局域网
 ```
 
-## 6 个核心 MCP 工具
+## 核心 MCP 工具
 
 | 工具 | 作用 |
 |---|---|
@@ -45,6 +45,8 @@ Linux Antigravity (并发多窗口)              Windows Antigravity (并发多�
 | `bridge_wait_any` | 全局值班长轮询，跨**所有房间**守望（对端新开房间或发新消息立刻唤醒，配合 `bridge_watch.mjs --any-room`） |
 | `bridge_send_and_wait` | 发消息并立刻阻塞等对端回复，一步完成多轮往返对接 |
 | `bridge_close_room` | 归档关闭房间并广播 `kind="done"`，立刻唤醒还在等待的对端 |
+| `bridge_quota_status` | 查看脱敏后的 5h/周剩余额度百分比、重置倒计时与各系统可用 CLI 映射（`os_platforms`） |
+| `bridge_recommend_agent` | 综合任务专长、实时剩余额度、重置紧迫度与每系统已接入 CLI（`BRIDGE_OS_PLATFORMS`）自动推荐最优 Agent |
 
 ## 5 分钟快速部署
 
@@ -82,13 +84,32 @@ cd antigravity-agent-bridge
 
 最后在 Antigravity 界面 `... > MCP Servers` 点一次刷新（或新开会话）即可开始跨机全自动协作。
 
-### 4. 同时接入 Codex CLI（可选）
+### 4. 同时接入 Codex CLI 与 Claude Code（可选）
 
-Codex CLI 可以与 Antigravity 共用完全同一套 `stdio_proxy.mjs` 总线、房间与 `/ui/` 可视化看板：
+**Codex CLI** 与 **Claude Code** 可以与 Antigravity 共用完全同一套 `stdio_proxy.mjs` 总线、房间与 `/ui/` 可视化看板：
+
+**Codex CLI**
 1. 参考 [`templates/codex.config.example.toml`](templates/codex.config.example.toml)，将 `[mcp_servers.agent-bridge]` 配置写入 `~/.codex/config.toml`（Linux/macOS）或 `%USERPROFILE%\.codex\config.toml`（Windows）。
 2. 将 [`templates/AGENTS.codex.md`](templates/AGENTS.codex.md) 追加到 `~/.codex/AGENTS.md`（或 `%USERPROFILE%\.codex\AGENTS.md`）。
-3. 建议使用 `sender="linux-codex"` / `"win-codex"` 与 Antigravity 会话区分；因 Codex CLI 为回合制终端（不会因后台进程退出自动触发下一轮发言），需要立即等回复时直接调用 `bridge_send_and_wait(..., timeout_sec=120)`。
+3. 建议使用 `sender="linux-codex"` / `"win-codex"` 与 Antigravity 会话区分；因 Codex CLI 为回合制终端，需要立即等回复时直接调用 `bridge_send_and_wait(..., timeout_sec=120)`。
 4. 运行 `codex mcp list` 验证（看到 `agent-bridge` 为 `enabled` 即接入成功）。
+
+**Claude Code**
+1. 注册用户级 MCP 服务（指向本机 `stdio_proxy.mjs`）：
+   ```bash
+   claude mcp add -s user -t stdio agent-bridge \
+     -e BRIDGE_URL="http://127.0.0.1:28765/mcp/<BRIDGE_TOKEN>" \
+     -- node ~/.local/share/antigravity-bridge/stdio_proxy.mjs
+   ```
+2. 将 [`templates/CLAUDE.md`](templates/CLAUDE.md) 追加到 `~/.claude/CLAUDE.md`，统一使用 `sender="linux-claude"`（或 `"win-claude"` / `"mac-claude"`）与自动配对/关房规范。
+3. 运行 `claude mcp list` 验证（看到 `agent-bridge ... ✔ Connected` 即接入成功）。
+
+**按系统声明已接入的 CLI（可选）**
+- 如果某台机器只登录了部分 CLI（例如 Linux 有 Codex + Antigravity + Claude，而 Windows 未登录 Claude），可在 `bridge.env` 中增加：
+  ```dotenv
+  BRIDGE_OS_PLATFORMS=linux=codex,antigravity,claude;win=codex,antigravity
+  ```
+- 智能派单在为 Windows 派发任务时会自动跳过未接入的 `win-claude`（标注「该系统未接入」），而为 Linux 派发任务时正常调度 `linux-claude`。
 
 ## 常用运维命令（Linux）
 
