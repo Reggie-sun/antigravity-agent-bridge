@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "antigravity-agent-bridge"
-version = "0.2.2"
+version = "0.3.0"
 description = "Cross-machine room-isolated MCP message bus for concurrent Linux and Windows AI coding agents (Antigravity, Claude Code, Codex, etc.)"
 readme = "README.md"
 license = { text = "MIT" }
@@ -20,3 +20,6 @@ antigravity-bridge = "antigravity_bridge.server:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+antigravity_bridge = ["static/*"]

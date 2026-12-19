@@ -312,6 +312,85 @@ class TestHttpMcpEndpoint(unittest.TestCase):
                 with TestClient(app, client=("192.168.1.50", 50000)) as blocked_client:
                     r_blocked = blocked_client.get("/health")
                     self.assertEqual(r_blocked.status_code, 403)
+                    r_ui_blocked = blocked_client.get("/ui/")
+                    self.assertEqual(r_ui_blocked.status_code, 403)
+            finally:
+                store.close()
+
+    def test_dashboard_ui_and_api_endpoints(self) -> None:
+        token = "testtoken_0123456789abcdef"
+        with tempfile.TemporaryDirectory() as tmpdir:
+            app, store = build_app(
+                db_path=Path(tmpdir) / "bridge.db",
+                token=token,
+                allowed_hosts=["testserver", "testserver:*", "127.0.0.1:*"],
+            )
+            try:
+                with TestClient(app, client=("127.0.0.1", 50000)) as client:
+                    # Static UI assets served cleanly without leaking MCP token
+                    r_root = client.get("/", follow_redirects=False)
+                    self.assertEqual(r_root.status_code, 302)
+                    r_html = client.get("/ui/")
+                    self.assertEqual(r_html.status_code, 200)
+                    self.assertNotIn(token, r_html.text)
+                    self.assertEqual(client.get("/ui/app.css").status_code, 200)
+                    self.assertEqual(client.get("/ui/app.js").status_code, 200)
+
+                    # CSRF header required for write endpoints
+                    r_no_csrf = client.post(
+                        "/api/room/messages",
+                        json={"room": "demo:main", "sender": "user", "body": "hi"},
+                    )
+                    self.assertEqual(r_no_csrf.status_code, 403)
+
+                    # Post message via UI API
+                    r_post = client.post(
+                        "/api/room/messages",
+                        headers={"X-Bridge-UI": "1"},
+                        json={
+                            "room": "demo:feat/ui",
+                            "sender": "linux",
+                            "kind": "ask",
+                            "body": "Please verify MSI build",
+                        },
+                    )
+                    self.assertEqual(r_post.status_code, 200, r_post.text)
+                    self.assertEqual(r_post.json()["seq"], 1)
+
+                    r_reply = client.post(
+                        "/api/room/messages",
+                        headers={"X-Bridge-UI": "1"},
+                        json={
+                            "room": "demo:feat/ui",
+                            "sender": "win",
+                            "kind": "reply",
+                            "body": "MSI verified OK",
+                        },
+                    )
+                    self.assertEqual(r_reply.status_code, 200)
+
+                    # Overview & room detail
+                    r_ov = client.get("/api/overview?status=all")
+                    self.assertEqual(r_ov.status_code, 200)
+                    ov = r_ov.json()
+                    self.assertEqual(ov["open_count"], 1)
+                    self.assertEqual(ov["total_messages"], 2)
+                    self.assertEqual(ov["rooms"][0]["health"]["severity"], "ok")
+
+                    r_detail = client.get("/api/room?name=demo:feat/ui")
+                    self.assertEqual(r_detail.status_code, 200)
+                    detail = r_detail.json()
+                    self.assertEqual(len(detail["messages"]), 2)
+                    self.assertIsNotNone(detail["avg_turn_sec"])
+
+                    # Close room via UI API
+                    r_close = client.post(
+                        "/api/room/close",
+                        headers={"X-Bridge-UI": "1"},
+                        json={"room": "demo:feat/ui", "summary": "Shipped"},
+                    )
+                    self.assertEqual(r_close.status_code, 200)
+                    self.assertEqual(r_close.json()["room_status"], "closed")
             finally:
                 store.close()
 

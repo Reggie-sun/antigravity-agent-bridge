@@ -98,5 +98,6 @@ PY
 TS_IP="$( (command -v tailscale >/dev/null 2>&1 && tailscale ip -4 2>/dev/null | head -n 1) || echo '<YOUR_LINUX_TAILSCALE_IP>' )"
 echo ""
 echo "Linux setup complete!"
+echo "Live Dashboard UI: http://127.0.0.1:$PORT/ui/  (Tailscale: http://$TS_IP:$PORT/ui/)"
 echo "Next on Windows, run scripts/install-windows.ps1 with:"
 echo "  -BridgeUrl \"http://$TS_IP:$PORT/mcp/<BRIDGE_TOKEN_FROM_bridge.env>\""

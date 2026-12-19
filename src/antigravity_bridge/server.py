@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import ipaddress
+import json
 import logging
 import os
 import shutil
@@ -10,12 +12,13 @@ import socket
 import subprocess
 from pathlib import Path
 from typing import Any, Sequence
+from urllib.parse import urlparse
 
 import uvicorn
 from mcp.server.mcpserver import MCPServer
 from mcp.server.transport_security import TransportSecuritySettings
 from starlette.requests import Request
-from starlette.responses import JSONResponse
+from starlette.responses import FileResponse, JSONResponse, RedirectResponse, StreamingResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from antigravity_bridge.store import BridgeStore
@@ -327,6 +330,137 @@ def build_app(
     async def health_check(_request: Request) -> JSONResponse:
         open_rooms = store.list_rooms(status="open")
         return JSONResponse({"ok": True, "service": "antigravity-agent-bridge", "open_rooms": len(open_rooms)})
+
+    static_dir = Path(__file__).resolve().parent / "static"
+
+    def _check_ui_write_csrf(request: Request) -> JSONResponse | None:
+        if request.headers.get("x-bridge-ui") != "1":
+            return JSONResponse({"error": "missing X-Bridge-UI header"}, status_code=403)
+        origin = request.headers.get("origin")
+        host = request.headers.get("host")
+        if origin and host:
+            parsed = urlparse(origin)
+            if parsed.netloc and parsed.netloc.lower() != host.lower():
+                return JSONResponse({"error": "cross-origin write forbidden"}, status_code=403)
+        return None
+
+    @mcp.custom_route("/", methods=["GET"])
+    async def root_redirect(_request: Request) -> RedirectResponse:
+        return RedirectResponse(url="/ui/", status_code=302)
+
+    @mcp.custom_route("/ui", methods=["GET"])
+    async def ui_redirect(_request: Request) -> RedirectResponse:
+        return RedirectResponse(url="/ui/", status_code=302)
+
+    @mcp.custom_route("/ui/", methods=["GET"])
+    async def ui_index(_request: Request):
+        index_path = static_dir / "index.html"
+        if not index_path.is_file():
+            return JSONResponse({"error": "UI assets not installed"}, status_code=404)
+        return FileResponse(index_path, media_type="text/html; charset=utf-8", headers={"Cache-Control": "no-cache"})
+
+    @mcp.custom_route("/ui/app.css", methods=["GET"])
+    async def ui_css(_request: Request):
+        css_path = static_dir / "app.css"
+        if not css_path.is_file():
+            return JSONResponse({"error": "app.css not found"}, status_code=404)
+        return FileResponse(css_path, media_type="text/css; charset=utf-8", headers={"Cache-Control": "no-cache"})
+
+    @mcp.custom_route("/ui/app.js", methods=["GET"])
+    async def ui_js(_request: Request):
+        js_path = static_dir / "app.js"
+        if not js_path.is_file():
+            return JSONResponse({"error": "app.js not found"}, status_code=404)
+        return FileResponse(
+            js_path,
+            media_type="application/javascript; charset=utf-8",
+            headers={"Cache-Control": "no-cache"},
+        )
+
+    @mcp.custom_route("/api/overview", methods=["GET"])
+    async def api_overview(request: Request) -> JSONResponse:
+        status = request.query_params.get("status", "all")
+        try:
+            data = store.get_dashboard_overview(status=status)
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        return JSONResponse(data, headers={"Cache-Control": "no-store"})
+
+    @mcp.custom_route("/api/room", methods=["GET"])
+    async def api_room_detail(request: Request) -> JSONResponse:
+        room = request.query_params.get("name", "").strip()
+        if not room:
+            return JSONResponse({"error": "query parameter 'name' is required"}, status_code=400)
+        limit_raw = request.query_params.get("limit", "200")
+        try:
+            limit = int(limit_raw)
+            data = store.get_room_detail(room=room, limit=limit)
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        return JSONResponse(data, headers={"Cache-Control": "no-store"})
+
+    @mcp.custom_route("/api/room/messages", methods=["POST"])
+    async def api_room_post(request: Request) -> JSONResponse:
+        if err := _check_ui_write_csrf(request):
+            return err
+        try:
+            payload = await request.json()
+        except Exception:
+            return JSONResponse({"error": "invalid JSON body"}, status_code=400)
+        room = str(payload.get("room") or "").strip()
+        sender = str(payload.get("sender") or "user").strip() or "user"
+        body = str(payload.get("body") or "").strip()
+        kind = str(payload.get("kind") or "msg").strip() or "msg"
+        try:
+            res = await store.post_message(room=room, sender=sender, body=body, kind=kind)
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        return JSONResponse(res)
+
+    @mcp.custom_route("/api/room/close", methods=["POST"])
+    async def api_room_close(request: Request) -> JSONResponse:
+        if err := _check_ui_write_csrf(request):
+            return err
+        try:
+            payload = await request.json()
+        except Exception:
+            return JSONResponse({"error": "invalid JSON body"}, status_code=400)
+        room = str(payload.get("room") or "").strip()
+        sender = str(payload.get("sender") or "user").strip() or "user"
+        summary = str(payload.get("summary") or "").strip()
+        try:
+            res = await store.close_room(room=room, sender=sender, summary=summary)
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        return JSONResponse(res)
+
+    @mcp.custom_route("/api/events", methods=["GET"])
+    async def api_events(request: Request) -> StreamingResponse:
+        async def event_stream():
+            version = store.get_event_version()
+            yield f"event: ready\ndata: {json.dumps({'version': version})}\n\n"
+            while True:
+                if await request.is_disconnected():
+                    break
+                try:
+                    new_ver = await store.wait_for_change(version, timeout_sec=15.0)
+                except asyncio.CancelledError:
+                    break
+                if new_ver > version:
+                    version = new_ver
+                    yield f"event: update\ndata: {json.dumps({'version': version})}\n\n"
+                else:
+                    yield ": keepalive\n\n"
+
+        return StreamingResponse(
+            event_stream(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
+        )
 
     hosts = allowed_hosts if allowed_hosts is not None else detect_default_allowed_hosts()
     enable_rebinding = "*" not in hosts

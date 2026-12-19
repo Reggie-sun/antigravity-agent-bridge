@@ -82,6 +82,7 @@ class BridgeStore:
         self._cond_lock = threading.Lock()
         self._room_conditions: dict[str, asyncio.Condition] = {}
         self._global_condition: asyncio.Condition | None = None
+        self._event_version = 1
         self._conn = sqlite3.connect(
             str(self.db_path),
             check_same_thread=False,
@@ -176,13 +177,40 @@ class BridgeStore:
                 self._global_condition = asyncio.Condition()
             return self._global_condition
 
+    def get_event_version(self) -> int:
+        return self._event_version
+
+    def _bump_event_version(self) -> int:
+        self._event_version += 1
+        return self._event_version
+
+    async def _notify_global(self) -> None:
+        self._bump_event_version()
+        gcond = self._get_global_condition()
+        async with gcond:
+            gcond.notify_all()
+
     async def _notify_room(self, room: str) -> None:
+        self._bump_event_version()
         cond = self._get_condition(room)
         async with cond:
             cond.notify_all()
         gcond = self._get_global_condition()
         async with gcond:
             gcond.notify_all()
+
+    async def wait_for_change(self, after_version: int, timeout_sec: float = 15.0) -> int:
+        if self._event_version > after_version:
+            return self._event_version
+        gcond = self._get_global_condition()
+        try:
+            async with gcond:
+                if self._event_version > after_version:
+                    return self._event_version
+                await asyncio.wait_for(gcond.wait(), timeout=max(0.5, float(timeout_sec)))
+        except asyncio.TimeoutError:
+            pass
+        return self._event_version
 
     @staticmethod
     def _row_to_message(row: sqlite3.Row) -> dict[str, Any]:
@@ -668,6 +696,7 @@ class BridgeStore:
             cwd=cwd,
             task=task,
         )
+        await self._notify_global()
 
         cond = self._get_condition(clean_room)
         deadline = time.monotonic() + safe_timeout
@@ -888,3 +917,214 @@ class BridgeStore:
                 state="active" if got_messages else "waiting",
                 create_room=False,
             )
+
+    @staticmethod
+    def _format_duration_short(seconds: int | None) -> str:
+        if seconds is None:
+            return "-"
+        if seconds < 60:
+            return f"{seconds}s"
+        if seconds < 3600:
+            return f"{seconds // 60}m {seconds % 60}s"
+        return f"{seconds // 3600}h {(seconds % 3600) // 60}m"
+
+    @staticmethod
+    def _compute_avg_turn_sec(messages: list[dict[str, Any]]) -> int | None:
+        deltas: list[float] = []
+        prev_ts: datetime | None = None
+        prev_sender: str | None = None
+        for m in messages:
+            sender = m.get("sender")
+            raw_ts = m.get("created_at")
+            if not sender or not raw_ts:
+                continue
+            try:
+                cur_ts = datetime.fromisoformat(raw_ts)
+                if cur_ts.tzinfo is None:
+                    cur_ts = cur_ts.replace(tzinfo=timezone.utc)
+            except ValueError:
+                continue
+            if prev_ts is not None and prev_sender is not None and sender != prev_sender:
+                diff = (cur_ts - prev_ts).total_seconds()
+                if 0 <= diff <= 3600:
+                    deltas.append(diff)
+            prev_ts = cur_ts
+            prev_sender = sender
+        if not deltas:
+            return None
+        return max(1, int(round(sum(deltas) / len(deltas))))
+
+    def _compute_room_health(
+        self,
+        *,
+        status: str,
+        peers: list[dict[str, Any]],
+        waiting_peers: list[str],
+        global_watchers: list[str],
+        last_sender: str | None,
+        last_kind: str | None,
+        last_created_at: str | None,
+        summary: str = "",
+    ) -> dict[str, Any]:
+        last_age = _idle_seconds(last_created_at)
+        if status == "closed":
+            return {
+                "code": "closed",
+                "severity": "muted",
+                "label": "已归档",
+                "detail": summary[:120] if summary else "任务已收口关闭",
+                "last_age_sec": last_age,
+            }
+        if last_kind == "blocker":
+            return {
+                "code": "blocked",
+                "severity": "danger",
+                "label": "阻塞告警",
+                "detail": f"{last_sender or 'peer'} 报告阻塞，需处理",
+                "last_age_sec": last_age,
+            }
+        waiting_os = {p.get("os") for p in peers if p.get("live_waiting") and p.get("os") != "unknown"}
+        if len(waiting_os) >= 2:
+            return {
+                "code": "mutual_wait",
+                "severity": "warn",
+                "label": "双端互等",
+                "detail": f"两端同时处于等待中（{', '.join(waiting_peers)}）",
+                "last_age_sec": last_age,
+            }
+        non_sender_waiting = [p for p in waiting_peers if p != last_sender]
+        non_sender_global = [p for p in global_watchers if p != last_sender]
+        if (
+            last_kind in {"ask", "handoff", "msg"}
+            and last_sender
+            and not non_sender_waiting
+            and not non_sender_global
+            and last_age is not None
+            and last_age >= 180
+        ):
+            return {
+                "code": "peer_idle",
+                "severity": "warn",
+                "label": "对端未在监听",
+                "detail": f"{last_sender} 发出后已过 {self._format_duration_short(last_age)}，对端无在线守望",
+                "last_age_sec": last_age,
+            }
+        if waiting_peers:
+            return {
+                "code": "flowing",
+                "severity": "ok",
+                "label": "协同运行中",
+                "detail": f"在线守望：{', '.join(waiting_peers)}",
+                "last_age_sec": last_age,
+            }
+        return {
+            "code": "active",
+            "severity": "ok",
+            "label": "活跃中",
+            "detail": f"最近消息来自 {last_sender or '-'}（{self._format_duration_short(last_age)}前）",
+            "last_age_sec": last_age,
+        }
+
+    def get_dashboard_overview(self, status: str = "all") -> dict[str, Any]:
+        rooms = self.list_rooms(status=status)
+        global_watchers = self.get_global_watchers()
+
+        with self._lock:
+            msg_total_row = self._conn.execute(
+                "SELECT COUNT(*) AS cnt FROM messages WHERE room != '__any__'"
+            ).fetchone()
+            total_messages = int(msg_total_row["cnt"]) if msg_total_row else 0
+            last_ts_map = {
+                row["room"]: row["created_at"]
+                for row in self._conn.execute(
+                    """
+                    SELECT m.room, m.created_at
+                    FROM messages m
+                    INNER JOIN (
+                        SELECT room, MAX(seq) AS max_seq FROM messages GROUP BY room
+                    ) latest ON m.room = latest.room AND m.seq = latest.max_seq
+                    """
+                ).fetchall()
+            }
+
+        enriched_rooms: list[dict[str, Any]] = []
+        open_count = 0
+        closed_count = 0
+        waiting_total = 0
+        attention_count = 0
+
+        for r in rooms:
+            last_ts = last_ts_map.get(r["room"]) or r.get("updated_at")
+            health = self._compute_room_health(
+                status=r["status"],
+                peers=r["peers"],
+                waiting_peers=r["waiting_peers"],
+                global_watchers=global_watchers,
+                last_sender=r["last_sender"],
+                last_kind=r["last_kind"],
+                last_created_at=last_ts,
+                summary=r.get("summary", ""),
+            )
+            item = dict(r)
+            item["last_message_at"] = last_ts
+            item["health"] = health
+            enriched_rooms.append(item)
+
+            if r["status"] == "open":
+                open_count += 1
+                waiting_total += len(r["waiting_peers"])
+                if health["severity"] in {"warn", "danger"}:
+                    attention_count += 1
+            else:
+                closed_count += 1
+
+        # Also count open/closed globally if filtered
+        if status != "all":
+            all_rooms = self.list_rooms(status="all")
+            open_count = sum(1 for r in all_rooms if r["status"] == "open")
+            closed_count = sum(1 for r in all_rooms if r["status"] == "closed")
+
+        return {
+            "version": self._event_version,
+            "server_time": _utc_now(),
+            "status_filter": status,
+            "open_count": open_count,
+            "closed_count": closed_count,
+            "waiting_count": waiting_total + len(global_watchers),
+            "attention_count": attention_count,
+            "total_messages": total_messages,
+            "global_watchers": global_watchers,
+            "rooms": enriched_rooms,
+        }
+
+    def get_room_detail(self, room: str, limit: int = 200) -> dict[str, Any]:
+        snapshot = self.read_messages(room=room, after_seq=0, limit=limit)
+        global_watchers = self.get_global_watchers()
+        with self._lock:
+            room_row = self._conn.execute(
+                "SELECT status, summary, created_at, updated_at FROM rooms WHERE name = ?",
+                (snapshot["room"],),
+            ).fetchone()
+        messages = snapshot["messages"]
+        last_msg = messages[-1] if messages else None
+        summary = room_row["summary"] if room_row else ""
+        health = self._compute_room_health(
+            status=snapshot["room_status"],
+            peers=snapshot["peers"],
+            waiting_peers=snapshot["waiting_peers"],
+            global_watchers=global_watchers,
+            last_sender=last_msg["sender"] if last_msg else None,
+            last_kind=last_msg["kind"] if last_msg else None,
+            last_created_at=last_msg["created_at"] if last_msg else (room_row["updated_at"] if room_row else None),
+            summary=summary,
+        )
+        return {
+            **snapshot,
+            "summary": summary,
+            "created_at": room_row["created_at"] if room_row else None,
+            "updated_at": room_row["updated_at"] if room_row else None,
+            "global_watchers": global_watchers,
+            "avg_turn_sec": self._compute_avg_turn_sec(messages),
+            "health": health,
+            "version": self._event_version,
+        }
