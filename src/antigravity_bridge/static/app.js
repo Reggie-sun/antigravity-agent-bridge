@@ -45,6 +45,17 @@
     missionSections: document.getElementById("missionSections"),
     fleetGlobalWatchers: document.getElementById("fleetGlobalWatchers"),
     fleetSearch: document.getElementById("fleetSearch"),
+    toggleDispatchBtn: document.getElementById("toggleDispatchBtn"),
+    quotaStrip: document.getElementById("quotaStrip"),
+    quotaCards: document.getElementById("quotaCards"),
+    dispatchPanel: document.getElementById("dispatchPanel"),
+    dispatchForm: document.getElementById("dispatchForm"),
+    dispatchTaskInput: document.getElementById("dispatchTaskInput"),
+    dispatchTypeSelect: document.getElementById("dispatchTypeSelect"),
+    dispatchOsSelect: document.getElementById("dispatchOsSelect"),
+    dispatchRecommendBtn: document.getElementById("dispatchRecommendBtn"),
+    closeDispatchBtn: document.getElementById("closeDispatchBtn"),
+    dispatchResult: document.getElementById("dispatchResult"),
     countOpen: document.getElementById("countOpen"),
     countAttention: document.getElementById("countAttention"),
     countClosed: document.getElementById("countClosed"),
@@ -1356,6 +1367,188 @@
     }
   }
 
+  function quotaTone(pct, eligible = true) {
+    if (!eligible) return "danger";
+    if (pct === null || pct === undefined) return "muted";
+    if (pct < 10) return "danger";
+    if (pct < 30) return "warn";
+    return "ok";
+  }
+
+  function renderQuotaStrip(snapshot) {
+    if (!snapshot || !snapshot.configured || !Array.isArray(snapshot.platforms) || !snapshot.platforms.length) {
+      el.quotaStrip.hidden = true;
+      el.quotaCards.innerHTML = "";
+      return;
+    }
+    el.quotaStrip.hidden = false;
+    const frag = document.createDocumentFragment();
+    for (const p of snapshot.platforms) {
+      const card = document.createElement("div");
+      card.className = "quota-card";
+      const avail = Number(p.available_accounts || 0);
+      const total = Number(p.total_accounts || 0);
+      const eff = p.effective_pct;
+      const eligible = Boolean(p.service_running) && avail > 0;
+      const tone = quotaTone(eff, eligible);
+
+      const renderRow = (winLabel, pct, countdown) => {
+        if (pct === null || pct === undefined) {
+          return `<div class="quota-row">
+            <span class="quota-win-label">${escapeHtml(winLabel)}</span>
+            <div class="quota-track"><div class="quota-fill" style="width:0%"></div></div>
+            <span class="quota-row-meta">-</span>
+          </div>`;
+        }
+        const safePct = Math.max(0, Math.min(100, Number(pct)));
+        const rTone = quotaTone(safePct, eligible);
+        const cdText = countdown ? `${countdown} 后重置` : "";
+        return `<div class="quota-row">
+          <span class="quota-win-label">${escapeHtml(winLabel)}</span>
+          <div class="quota-track"><div class="quota-fill" data-tone="${escapeHtml(rTone)}" style="width:${safePct.toFixed(0)}%"></div></div>
+          <span class="quota-row-meta">${safePct.toFixed(0)}%${cdText ? " · " + escapeHtml(cdText) : ""}</span>
+        </div>`;
+      };
+
+      card.innerHTML = `
+        <div class="quota-card-head">
+          <span class="quota-platform">
+            <span class="quota-dot" data-tone="${escapeHtml(tone)}" aria-hidden="true"></span>
+            <span>${escapeHtml(p.label || p.platform)}</span>
+          </span>
+          <span class="quota-avail">${avail}/${total} 可用</span>
+        </div>
+        <div class="quota-bars">
+          ${renderRow("5h", p.five_hour_pct, p.five_hour_countdown)}
+          ${renderRow("周", p.weekly_pct, p.weekly_countdown)}
+        </div>
+      `;
+      frag.appendChild(card);
+    }
+    el.quotaCards.innerHTML = "";
+    el.quotaCards.appendChild(frag);
+  }
+
+  async function fetchQuota() {
+    try {
+      const data = await apiJson("/api/quota");
+      state.quota = data;
+      renderQuotaStrip(data);
+    } catch {
+      // Keep quota strip hidden on fetch error without disrupting rooms
+    }
+  }
+
+  function renderDispatchResult(rec) {
+    if (!rec || !Array.isArray(rec.candidates)) {
+      el.dispatchResult.hidden = true;
+      return;
+    }
+    el.dispatchResult.hidden = false;
+    const defaultRoom = `${el.dispatchOsSelect.value}:${rec.task_type}`;
+    const candsHtml = rec.candidates
+      .map((c) => {
+        const isWinner = c.platform === rec.recommended_platform;
+        const pctLabel =
+          c.effective_pct !== null && c.effective_pct !== undefined ? `${Math.round(c.effective_pct)}%` : "未知";
+        const resetLabel = c.reset_note || (c.weekly_countdown ? `周重置 ${c.weekly_countdown} 后` : "-");
+        const tags = [];
+        if ((c.flags || []).includes("burn_before_reset")) tags.push("快重置");
+        if ((c.flags || []).includes("tight_quota")) tags.push("额度紧");
+        if ((c.flags || []).includes("low_quota")) tags.push("低额度");
+        const tagSuffix = tags.length ? ` · ${tags.join("/")}` : "";
+        return `<div class="dispatch-cand" data-winner="${isWinner}" data-eligible="${Boolean(c.eligible)}">
+          <div class="dispatch-cand-top">
+            <span>${escapeHtml(c.label)} (${escapeHtml(c.sender)})</span>
+            <span>${c.eligible ? Number(c.score).toFixed(2) : "不可用"}</span>
+          </div>
+          <span>适配 ${Math.round(c.fitness * 100)}% · 额度系数×${Number(c.health_factor).toFixed(2)} (${escapeHtml(pctLabel)}) · 重置×${Number(c.reset_bonus).toFixed(2)}</span>
+          <span>${escapeHtml(resetLabel + tagSuffix)}</span>
+        </div>`;
+      })
+      .join("");
+
+    el.dispatchResult.innerHTML = `
+      <div class="dispatch-winner-bar">
+        <div class="dispatch-winner-info">
+          <span class="dispatch-winner-title">推荐派给：${escapeHtml(rec.recommended_label)}（<code>${escapeHtml(rec.recommended_sender)}</code> · 评分 ${Number(rec.score).toFixed(2)}）</span>
+          <span class="dispatch-winner-reason">${escapeHtml(rec.reason || "")}</span>
+        </div>
+        <div class="dispatch-send-row">
+          <input type="text" id="dispatchRoomInput" value="${escapeHtml(state.selectedRoom || defaultRoom)}" aria-label="目标房间名" />
+          <button type="button" class="btn-primary" id="dispatchSendBtn">派入房间</button>
+        </div>
+      </div>
+      <div class="dispatch-rank-grid">${candsHtml}</div>
+      <span class="dispatch-feedback" id="dispatchFeedback" hidden></span>
+    `;
+
+    const sendBtn = document.getElementById("dispatchSendBtn");
+    if (sendBtn) {
+      sendBtn.addEventListener("click", handleDispatchSend);
+    }
+  }
+
+  async function handleDispatchRecommend(ev) {
+    ev.preventDefault();
+    const task = el.dispatchTaskInput.value.trim();
+    if (!task) {
+      el.dispatchTaskInput.focus();
+      return;
+    }
+    el.dispatchRecommendBtn.disabled = true;
+    try {
+      const rec = await apiJson("/api/dispatch/recommend", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Bridge-UI": "1" },
+        body: JSON.stringify({
+          task,
+          task_type: el.dispatchTypeSelect.value,
+          target_os: el.dispatchOsSelect.value,
+        }),
+      });
+      renderDispatchResult(rec);
+    } finally {
+      el.dispatchRecommendBtn.disabled = false;
+    }
+  }
+
+  async function handleDispatchSend() {
+    const task = el.dispatchTaskInput.value.trim();
+    const roomInput = document.getElementById("dispatchRoomInput");
+    const fb = document.getElementById("dispatchFeedback");
+    const sendBtn = document.getElementById("dispatchSendBtn");
+    const room = roomInput ? roomInput.value.trim() : "";
+    if (!task || !room) return;
+    if (sendBtn) sendBtn.disabled = true;
+    try {
+      const res = await apiJson("/api/dispatch/send", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Bridge-UI": "1" },
+        body: JSON.stringify({
+          task,
+          room,
+          task_type: el.dispatchTypeSelect.value,
+          target_os: el.dispatchOsSelect.value,
+        }),
+      });
+      if (fb) {
+        fb.hidden = false;
+        fb.removeAttribute("data-state");
+        fb.textContent = `已派单到 ${res.room} #${res.seq}（推荐：${res.routing?.recommended_sender || ""}）`;
+      }
+      await fetchAll();
+    } catch (err) {
+      if (fb) {
+        fb.hidden = false;
+        fb.setAttribute("data-state", "error");
+        fb.textContent = `派单失败：${err.message}`;
+      }
+    } finally {
+      if (sendBtn) sendBtn.disabled = false;
+    }
+  }
+
   async function fetchAll() {
     try {
       const ov = await apiJson("/api/overview?status=all");
@@ -1363,6 +1556,7 @@
       renderTopMetrics();
       renderOverview();
       renderQuickRoomSelect();
+      fetchQuota();
       if (state.view === "stage" && state.selectedRoom) {
         state.roomDetail = await apiJson(
           `/api/room?name=${encodeURIComponent(state.selectedRoom)}&limit=200`
@@ -1537,6 +1731,18 @@
       renderOverview();
     });
 
+    el.toggleDispatchBtn.addEventListener("click", () => {
+      const willOpen = el.dispatchPanel.hidden;
+      el.dispatchPanel.hidden = !willOpen;
+      el.toggleDispatchBtn.setAttribute("aria-expanded", String(willOpen));
+      if (willOpen) el.dispatchTaskInput.focus();
+    });
+    el.closeDispatchBtn.addEventListener("click", () => {
+      el.dispatchPanel.hidden = true;
+      el.toggleDispatchBtn.setAttribute("aria-expanded", "false");
+    });
+    el.dispatchForm.addEventListener("submit", handleDispatchRecommend);
+
     window.addEventListener("popstate", () => {
       const params = new URLSearchParams(window.location.search);
       const room = params.get("room");
@@ -1550,6 +1756,10 @@
     document.addEventListener("keydown", (ev) => {
       if (ev.key === "Escape") {
         if (!el.detailDrawer.hidden) closeDrawer();
+        else if (!el.dispatchPanel.hidden) {
+          el.dispatchPanel.hidden = true;
+          el.toggleDispatchBtn.setAttribute("aria-expanded", "false");
+        }
         else if (!el.composerBar.hidden) el.composerBar.hidden = true;
         else if (!el.closeConfirmBar.hidden) el.closeConfirmBar.hidden = true;
       } else if (

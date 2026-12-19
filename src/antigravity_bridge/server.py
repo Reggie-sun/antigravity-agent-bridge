@@ -21,6 +21,7 @@ from starlette.requests import Request
 from starlette.responses import FileResponse, JSONResponse, RedirectResponse, StreamingResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
 
+from antigravity_bridge.router import QuotaProvider, recommend_agent
 from antigravity_bridge.store import BridgeStore
 
 
@@ -138,12 +139,17 @@ def build_app(
     token: str,
     allowed_hosts: list[str] | None = None,
     allowed_networks: Sequence[ipaddress.IPv4Network | ipaddress.IPv6Network] = DEFAULT_ALLOWED_NETWORKS,
+    quota_provider: QuotaProvider | None = None,
 ) -> tuple[ASGIApp, BridgeStore]:
     if not token or len(token.strip()) < 16:
         raise ValueError("BRIDGE_TOKEN must be at least 16 characters")
 
     _quiet_stateless_mcp_logs()
     store = BridgeStore(db_path)
+    quotas = quota_provider if quota_provider is not None else QuotaProvider.from_env()
+    if quotas.configured:
+        # Warm cache asynchronously on startup so the first UI load is instant.
+        quotas.get_snapshot(force=True, wait_if_empty=False)
     mcp = MCPServer(
         name="agent-bridge",
         title="Antigravity Cross-Machine Agent Bridge",
@@ -326,6 +332,38 @@ def build_app(
     ) -> dict[str, Any]:
         return await store.close_room(room=room, sender=sender, summary=summary)
 
+    @mcp.tool(
+        name="bridge_quota_status",
+        description=(
+            "Return strictly sanitized remaining quota percentages (5h / weekly), reset countdowns, "
+            "and available account counts for Codex, Antigravity, and Claude (if a local quota provider "
+            "is configured via BRIDGE_AI_HUB_PATH or BRIDGE_QUOTA_JSON)."
+        ),
+    )
+    async def bridge_quota_status(refresh: bool = False) -> dict[str, Any]:
+        return quotas.get_snapshot(force=refresh, wait_if_empty=True)
+
+    @mcp.tool(
+        name="bridge_recommend_agent",
+        description=(
+            "Automatically recommend the best agent/CLI (Codex, Antigravity, or Claude) for a task "
+            "based on task fitness (backend/refactor/test -> Codex, frontend/ui/browser/orchestrate -> "
+            "Antigravity, review/architecture/docs -> Claude), live remaining quota, and burn-before-reset urgency."
+        ),
+    )
+    async def bridge_recommend_agent(
+        task: str,
+        task_type: str = "auto",
+        target_os: str = "linux",
+    ) -> dict[str, Any]:
+        snap = quotas.get_snapshot(wait_if_empty=True)
+        return recommend_agent(
+            task=task,
+            task_type=task_type,
+            target_os=target_os,
+            snapshots=snap["platforms"],
+        )
+
     @mcp.custom_route("/health", methods=["GET"])
     async def health_check(_request: Request) -> JSONResponse:
         open_rooms = store.list_rooms(status="open")
@@ -433,6 +471,79 @@ def build_app(
         except ValueError as exc:
             return JSONResponse({"error": str(exc)}, status_code=400)
         return JSONResponse(res)
+
+    @mcp.custom_route("/api/quota", methods=["GET"])
+    async def api_quota(request: Request) -> JSONResponse:
+        force = request.query_params.get("refresh") in {"1", "true", "yes"}
+        return JSONResponse(quotas.get_snapshot(force=force, wait_if_empty=False), headers={"Cache-Control": "no-store"})
+
+    @mcp.custom_route("/api/dispatch/recommend", methods=["POST"])
+    async def api_dispatch_recommend(request: Request) -> JSONResponse:
+        if err := _check_ui_write_csrf(request):
+            return err
+        try:
+            payload = await request.json()
+        except Exception:
+            return JSONResponse({"error": "invalid JSON body"}, status_code=400)
+        task = str(payload.get("task") or "").strip()
+        if not task:
+            return JSONResponse({"error": "task description is required"}, status_code=400)
+        task_type = str(payload.get("task_type") or "auto").strip()
+        target_os = str(payload.get("target_os") or "linux").strip()
+        snap = quotas.get_snapshot(wait_if_empty=False)
+        rec = recommend_agent(
+            task=task,
+            task_type=task_type,
+            target_os=target_os,
+            snapshots=snap["platforms"],
+        )
+        return JSONResponse(rec, headers={"Cache-Control": "no-store"})
+
+    @mcp.custom_route("/api/dispatch/send", methods=["POST"])
+    async def api_dispatch_send(request: Request) -> JSONResponse:
+        if err := _check_ui_write_csrf(request):
+            return err
+        try:
+            payload = await request.json()
+        except Exception:
+            return JSONResponse({"error": "invalid JSON body"}, status_code=400)
+        task = str(payload.get("task") or "").strip()
+        room = str(payload.get("room") or "").strip()
+        if not task or not room:
+            return JSONResponse({"error": "room and task are required"}, status_code=400)
+        task_type = str(payload.get("task_type") or "auto").strip()
+        target_os = str(payload.get("target_os") or "linux").strip()
+        snap = quotas.get_snapshot(wait_if_empty=False)
+        rec = recommend_agent(
+            task=task,
+            task_type=task_type,
+            target_os=target_os,
+            snapshots=snap["platforms"],
+        )
+        body = (
+            f"[智能派单 → `{rec['recommended_sender']}` | {rec['task_type_label']}]\n"
+            f"任务：{task}\n"
+            f"路由依据：{rec['reason']}（评分 {rec['score']:.2f}，模式 `{rec['execution_mode']}`）"
+        )
+        try:
+            res = await store.post_message(
+                room=room,
+                sender="dispatcher",
+                body=body,
+                kind="handoff",
+                task=task[:120],
+                meta={"routing": {
+                    "platform": rec["recommended_platform"],
+                    "sender": rec["recommended_sender"],
+                    "task_type": rec["task_type"],
+                    "execution_mode": rec["execution_mode"],
+                    "score": rec["score"],
+                    "reason": rec["reason"],
+                }},
+            )
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        return JSONResponse({**res, "routing": rec}, headers={"Cache-Control": "no-store"})
 
     @mcp.custom_route("/api/events", methods=["GET"])
     async def api_events(request: Request) -> StreamingResponse:

@@ -1,0 +1,640 @@
+"""Quota-aware, reset-time-aware, task-fitness agent router and dispatcher.
+
+Aggregates strictly sanitized platform counts, remaining quota percentages, and
+reset timestamps from an optional pluggable provider (either a JSON snapshot
+file via ``BRIDGE_QUOTA_JSON`` or an ``ai-account-hub``-compatible directory
+via ``BRIDGE_AI_HUB_PATH``). Never reads, logs, or exposes credentials, emails,
+account aliases, or tokens.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+import threading
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+
+PLATFORMS = ("codex", "antigravity", "claude")
+
+PLATFORM_LABELS: dict[str, str] = {
+    "codex": "Codex",
+    "antigravity": "Antigravity",
+    "claude": "Claude",
+}
+
+EXECUTION_MODES: dict[str, str] = {
+    "codex": "codex_exec",
+    "antigravity": "bridge_watch",
+    "claude": "claude_cli",
+}
+
+HUB_ADAPTER_MAP: dict[str, str] = {
+    "gpt": "codex",
+    "codex": "codex",
+    "antigravity": "antigravity",
+    "claude": "claude",
+}
+
+LOW_QUOTA_THRESHOLD_PCT = 10.0
+
+TASK_TYPE_LABELS: dict[str, str] = {
+    "backend": "后端开发",
+    "refactor": "重构迁移",
+    "test": "单测回归",
+    "debug": "排障修复",
+    "frontend": "前端界面",
+    "ui": "视觉设计",
+    "browser": "浏览器实测",
+    "orchestrate": "全局统筹",
+    "review": "代码审查",
+    "architecture": "架构设计",
+    "docs": "文档规范",
+    "general": "通用任务",
+}
+
+# Fitness weights (0..1) per task category.
+TASK_FITNESS: dict[str, dict[str, float]] = {
+    "backend": {"codex": 1.00, "claude": 0.90, "antigravity": 0.76},
+    "refactor": {"codex": 1.00, "claude": 0.90, "antigravity": 0.76},
+    "test": {"codex": 0.96, "claude": 0.86, "antigravity": 0.80},
+    "debug": {"codex": 0.96, "claude": 0.92, "antigravity": 0.82},
+    "frontend": {"antigravity": 1.00, "claude": 0.86, "codex": 0.70},
+    "ui": {"antigravity": 1.00, "claude": 0.85, "codex": 0.68},
+    "browser": {"antigravity": 1.00, "claude": 0.74, "codex": 0.64},
+    "orchestrate": {"antigravity": 1.00, "claude": 0.90, "codex": 0.76},
+    "review": {"claude": 1.00, "codex": 0.86, "antigravity": 0.85},
+    "architecture": {"claude": 1.00, "codex": 0.88, "antigravity": 0.86},
+    "docs": {"claude": 0.95, "antigravity": 0.90, "codex": 0.80},
+    "general": {"antigravity": 0.92, "codex": 0.90, "claude": 0.90},
+}
+
+_TASK_KEYWORDS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("browser", ("浏览器", "playwright", "webview", "e2e", "截图", "点击", "browser", "screenshot")),
+    ("ui", ("视觉", "配色", "排版", "动画", "svg", "css", "design.md", "ui", "ux", "响应式", "深色", "浅色")),
+    ("frontend", ("前端", "页面", "组件", "卡片", "看板", "react", "vue", "html", "dom", "frontend", "modal", "drawer")),
+    ("review", ("审查", "review", "复核", "审计", "audit", "diff", "code review")),
+    ("architecture", ("架构", "方案", "契约", "协议", "规范", "rfc", "architecture", "spec")),
+    ("docs", ("文档", "readme", "changelog", "说明", "手册", "doc")),
+    ("test", ("单测", "单元测试", "测试", "回归", "pytest", "unittest", "selftest", "门禁", "验收")),
+    ("debug", ("排查", "报错", "修复", "根因", "bug", "crash", "timeout", "503", "500", "401", "闪退")),
+    ("refactor", ("重构", "迁移", "拆分", "cleanup", "refactor", "dedupe")),
+    ("backend", ("后端", "接口", "数据库", "sqlite", "sql", "api", "mcp", "服务", "backend", "server", "cli", "打包", "msi")),
+    ("orchestrate", ("统筹", "协同", "派单", "总控", "编排", "调度", "orchestrate")),
+)
+
+
+def _parse_iso_utc(raw: str | None) -> datetime | None:
+    if not raw or not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _seconds_until(iso_ts: str | None, now: datetime | None = None) -> int | None:
+    dt = _parse_iso_utc(iso_ts)
+    if dt is None:
+        return None
+    ref = now or datetime.now(timezone.utc)
+    return max(0, int((dt - ref).total_seconds()))
+
+
+def format_countdown(seconds: int | None) -> str:
+    if seconds is None:
+        return "-"
+    if seconds < 60:
+        return f"{seconds}s"
+    if seconds < 3600:
+        return f"{seconds // 60}m"
+    if seconds < 86400:
+        h = seconds // 3600
+        m = (seconds % 3600) // 60
+        return f"{h}h {m}m" if m else f"{h}h"
+    d = seconds // 86400
+    h = (seconds % 86400) // 3600
+    return f"{d}d {h}h" if h else f"{d}d"
+
+
+def infer_task_type(task: str, explicit_type: str = "auto") -> str:
+    clean_explicit = str(explicit_type or "auto").strip().lower()
+    if clean_explicit and clean_explicit != "auto" and clean_explicit in TASK_FITNESS:
+        return clean_explicit
+    low = str(task or "").lower()
+    if not low.strip():
+        return "general"
+    for cat, keywords in _TASK_KEYWORDS:
+        if any(k in low for k in keywords):
+            return cat
+    return "general"
+
+
+def sender_for_platform(platform: str, target_os: str = "linux") -> str:
+    os_norm = str(target_os or "linux").strip().lower()
+    if os_norm in {"win", "windows", "win32"}:
+        os_prefix = "win"
+    elif os_norm in {"mac", "macos", "darwin", "osx"}:
+        os_prefix = "mac"
+    else:
+        os_prefix = "linux"
+
+    if platform == "antigravity":
+        return os_prefix
+    if platform == "codex":
+        return f"{os_prefix}-codex"
+    if platform == "claude":
+        return f"{os_prefix}-claude"
+    return f"{os_prefix}-{platform}"
+
+
+def _window_value(win: dict[str, Any] | None) -> tuple[float | None, str | None]:
+    if not isinstance(win, dict):
+        return None, None
+    rem = win.get("remaining_percent")
+    if rem is None:
+        return None, None
+    try:
+        pct = max(0.0, min(100.0, float(rem)))
+    except (TypeError, ValueError):
+        return None, None
+    resets_at = win.get("resets_at")
+    return round(pct, 1), str(resets_at) if resets_at else None
+
+
+def _aggregate_hub_snapshot(platform: str, raw_snap: dict[str, Any]) -> dict[str, Any]:
+    """Strip all PII and return strictly sanitized aggregate quota metrics."""
+    summary = raw_snap.get("summary") or {}
+    accounts = raw_snap.get("accounts") or []
+    service_running = bool(summary.get("service_running", False))
+    total_accounts = len(accounts)
+
+    eligible_accounts: list[dict[str, Any]] = []
+    for a in accounts:
+        if not isinstance(a, dict):
+            continue
+        if a.get("enabled") is False or a.get("paused") is True:
+            continue
+        if a.get("status") != "available":
+            continue
+        fh_pct, fh_reset = _window_value(a.get("five_hour"))
+        wk_pct, wk_reset = _window_value(a.get("weekly"))
+        eff_candidates = [p for p in (fh_pct, wk_pct) if p is not None]
+        eff_pct = min(eff_candidates) if eff_candidates else None
+        eligible_accounts.append(
+            {
+                "five_hour_pct": fh_pct,
+                "five_hour_reset_at": fh_reset,
+                "weekly_pct": wk_pct,
+                "weekly_reset_at": wk_reset,
+                "effective_pct": eff_pct,
+            }
+        )
+
+    best: dict[str, Any] | None = None
+    if eligible_accounts:
+        best = max(
+            eligible_accounts,
+            key=lambda x: (x["effective_pct"] if x["effective_pct"] is not None else -1.0),
+        )
+
+    return {
+        "platform": platform,
+        "label": PLATFORM_LABELS.get(platform, platform),
+        "service_running": service_running,
+        "available_accounts": len(eligible_accounts),
+        "total_accounts": total_accounts,
+        "five_hour_pct": best["five_hour_pct"] if best else None,
+        "five_hour_reset_at": best["five_hour_reset_at"] if best else None,
+        "weekly_pct": best["weekly_pct"] if best else None,
+        "weekly_reset_at": best["weekly_reset_at"] if best else None,
+        "effective_pct": best["effective_pct"] if best else None,
+        "quota_known": bool(best and best["effective_pct"] is not None),
+        "error": str(raw_snap.get("error"))[:120] if raw_snap.get("error") else None,
+    }
+
+
+def _normalize_external_snapshot(item: dict[str, Any]) -> dict[str, Any] | None:
+    plat = HUB_ADAPTER_MAP.get(str(item.get("platform") or "").strip().lower())
+    if not plat:
+        return None
+    fh = item.get("five_hour_pct")
+    wk = item.get("weekly_pct")
+    fh_val = round(max(0.0, min(100.0, float(fh))), 1) if fh is not None else None
+    wk_val = round(max(0.0, min(100.0, float(wk))), 1) if wk is not None else None
+    eff_list = [p for p in (fh_val, wk_val) if p is not None]
+    eff_val = min(eff_list) if eff_list else None
+    avail = int(item.get("available_accounts", 1 if (eff_val is None or eff_val > 0) else 0))
+    total = max(avail, int(item.get("total_accounts", 1)))
+    return {
+        "platform": plat,
+        "label": PLATFORM_LABELS.get(plat, plat),
+        "service_running": bool(item.get("service_running", True)),
+        "available_accounts": avail,
+        "total_accounts": total,
+        "five_hour_pct": fh_val,
+        "five_hour_reset_at": item.get("five_hour_reset_at"),
+        "weekly_pct": wk_val,
+        "weekly_reset_at": item.get("weekly_reset_at"),
+        "effective_pct": eff_val,
+        "quota_known": eff_val is not None,
+        "error": str(item.get("error"))[:120] if item.get("error") else None,
+    }
+
+
+def _score_reset_bonus(
+    *,
+    five_hour_pct: float | None,
+    five_hour_reset_at: str | None,
+    weekly_pct: float | None,
+    weekly_reset_at: str | None,
+    now: datetime,
+) -> tuple[float, str | None]:
+    """Reward platforms with meaningful quota nearing its reset deadline."""
+    bonus = 1.0
+    note: str | None = None
+
+    fh_sec = _seconds_until(five_hour_reset_at, now)
+    if fh_sec is not None and five_hour_pct is not None and five_hour_pct >= 25.0:
+        if fh_sec <= 2700:  # <= 45 min
+            urgency = 0.20 * (1.0 - (fh_sec / 2700.0) * 0.4)
+            bonus += urgency
+            note = f"5h 剩余 {five_hour_pct:.0f}% · {format_countdown(fh_sec)} 后重置"
+        elif fh_sec <= 5400 and five_hour_pct >= 50.0:  # <= 90 min
+            bonus += 0.08
+            note = f"5h 剩余 {five_hour_pct:.0f}% · {format_countdown(fh_sec)} 后重置"
+
+    wk_sec = _seconds_until(weekly_reset_at, now)
+    if wk_sec is not None and weekly_pct is not None and weekly_pct >= 20.0:
+        if wk_sec <= 86400:  # <= 24h
+            bonus += 0.25
+            note = f"周剩余 {weekly_pct:.0f}% · {format_countdown(wk_sec)} 后重置"
+        elif wk_sec <= 259200 and weekly_pct >= 25.0:  # <= 72h
+            bonus += 0.10
+            if note is None:
+                note = f"周剩余 {weekly_pct:.0f}% · {format_countdown(wk_sec)} 后重置"
+
+    return round(min(bonus, 1.35), 3), note
+
+
+def recommend_agent(
+    *,
+    task: str,
+    task_type: str = "auto",
+    target_os: str = "linux",
+    snapshots: list[dict[str, Any]] | None = None,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Rank Codex / Antigravity / Claude by task fitness, remaining quota, and reset urgency."""
+    ref_now = now or datetime.now(timezone.utc)
+    resolved_type = infer_task_type(task, task_type)
+    fitness_map = TASK_FITNESS.get(resolved_type, TASK_FITNESS["general"])
+
+    by_platform: dict[str, dict[str, Any]] = {}
+    for item in snapshots or []:
+        norm = _normalize_external_snapshot(item) if "effective_pct" not in item else item
+        if norm and norm.get("platform") in PLATFORMS:
+            by_platform[norm["platform"]] = norm
+
+    has_quota_data = bool(by_platform)
+    candidates: list[dict[str, Any]] = []
+
+    for plat in PLATFORMS:
+        snap = by_platform.get(plat)
+        fitness = float(fitness_map.get(plat, 0.75))
+        flags: list[str] = []
+
+        if snap is None:
+            eligible = not has_quota_data
+            health_factor = 0.85 if not has_quota_data else 0.0
+            reset_bonus = 1.0
+            reset_note = None
+            eff_pct = None
+            fh_pct = None
+            wk_pct = None
+            fh_reset = None
+            wk_reset = None
+            avail = 0
+            total = 0
+            svc_ok = False
+            if has_quota_data:
+                flags.append("no_snapshot")
+            else:
+                flags.append("fitness_only")
+        else:
+            avail = int(snap.get("available_accounts") or 0)
+            total = int(snap.get("total_accounts") or 0)
+            svc_ok = bool(snap.get("service_running", True))
+            fh_pct = snap.get("five_hour_pct")
+            wk_pct = snap.get("weekly_pct")
+            fh_reset = snap.get("five_hour_reset_at")
+            wk_reset = snap.get("weekly_reset_at")
+            eff_pct = snap.get("effective_pct")
+
+            eligible = svc_ok and avail > 0
+            if not svc_ok:
+                flags.append("service_down")
+            if avail <= 0:
+                flags.append("no_available_account")
+
+            if eff_pct is None:
+                health_factor = 0.82
+                flags.append("quota_unknown")
+            elif eff_pct < LOW_QUOTA_THRESHOLD_PCT:
+                health_factor = 0.25
+                flags.append("low_quota")
+            elif eff_pct < 25.0:
+                health_factor = 0.62
+                flags.append("tight_quota")
+            else:
+                # Smooth scale: 25% -> 0.78, 100% -> 1.05
+                health_factor = round(0.78 + ((eff_pct - 25.0) / 75.0) * 0.27, 3)
+
+            reset_bonus, reset_note = _score_reset_bonus(
+                five_hour_pct=fh_pct,
+                five_hour_reset_at=fh_reset,
+                weekly_pct=wk_pct,
+                weekly_reset_at=wk_reset,
+                now=ref_now,
+            )
+            if reset_bonus > 1.0:
+                flags.append("burn_before_reset")
+
+        raw_score = fitness * health_factor * reset_bonus
+        final_score = round(raw_score, 3) if eligible else 0.0
+
+        fh_cd = format_countdown(_seconds_until(fh_reset, ref_now)) if fh_reset else None
+        wk_cd = format_countdown(_seconds_until(wk_reset, ref_now)) if wk_reset else None
+
+        candidates.append(
+            {
+                "platform": plat,
+                "label": PLATFORM_LABELS[plat],
+                "sender": sender_for_platform(plat, target_os),
+                "execution_mode": EXECUTION_MODES[plat],
+                "eligible": eligible,
+                "score": final_score,
+                "fitness": round(fitness, 2),
+                "health_factor": round(health_factor, 3),
+                "reset_bonus": round(reset_bonus, 3),
+                "reset_note": reset_note,
+                "effective_pct": eff_pct,
+                "five_hour_pct": fh_pct,
+                "five_hour_reset_at": fh_reset,
+                "five_hour_countdown": fh_cd,
+                "weekly_pct": wk_pct,
+                "weekly_reset_at": wk_reset,
+                "weekly_countdown": wk_cd,
+                "available_accounts": avail,
+                "total_accounts": total,
+                "service_running": svc_ok,
+                "flags": flags,
+            }
+        )
+
+    candidates.sort(
+        key=lambda c: (
+            1 if c["eligible"] else 0,
+            c["score"],
+            c["fitness"],
+        ),
+        reverse=True,
+    )
+
+    winner = candidates[0]
+    type_label = TASK_TYPE_LABELS.get(resolved_type, resolved_type)
+    reason_parts = [f"{type_label}适配 {int(round(winner['fitness'] * 100))}%"]
+    if not winner["eligible"]:
+        reason_parts.append("当前无可用账号，仅作顺位参考")
+    elif not has_quota_data:
+        reason_parts.append("未配置额度源，按任务适配优先")
+    else:
+        if winner["reset_note"]:
+            reason_parts.append(winner["reset_note"])
+        elif winner["effective_pct"] is not None:
+            reason_parts.append(f"有效剩余 {winner['effective_pct']:.0f}%")
+        else:
+            reason_parts.append("额度未知（服务在线）")
+
+    return {
+        "task_type": resolved_type,
+        "task_type_label": type_label,
+        "target_os": target_os,
+        "quota_configured": has_quota_data,
+        "recommended_platform": winner["platform"],
+        "recommended_label": winner["label"],
+        "recommended_sender": winner["sender"],
+        "execution_mode": winner["execution_mode"],
+        "eligible": winner["eligible"],
+        "score": winner["score"],
+        "reason": " · ".join(reason_parts),
+        "candidates": candidates,
+        "evaluated_at": ref_now.isoformat(timespec="milliseconds"),
+    }
+
+
+class QuotaProvider:
+    """Thread-safe, non-blocking cached quota reader with pluggable local sources."""
+
+    def __init__(
+        self,
+        *,
+        hub_path: str | None = None,
+        json_path: str | None = None,
+        ttl_sec: float = 60.0,
+    ) -> None:
+        self.hub_path = (hub_path or "").strip() or None
+        self.json_path = (json_path or "").strip() or None
+        self.ttl_sec = max(10.0, float(ttl_sec))
+        self._lock = threading.Lock()
+        self._platforms: list[dict[str, Any]] = []
+        self._updated_at: str | None = None
+        self._updated_mono: float = 0.0
+        self._refreshing = False
+        self._last_error: str | None = None
+
+    @classmethod
+    def from_env(cls) -> "QuotaProvider":
+        return cls(
+            hub_path=os.environ.get("BRIDGE_AI_HUB_PATH"),
+            json_path=os.environ.get("BRIDGE_QUOTA_JSON"),
+            ttl_sec=float(os.environ.get("BRIDGE_QUOTA_TTL_SEC", "60")),
+        )
+
+    @property
+    def configured(self) -> bool:
+        return bool(self.json_path or self.hub_path)
+
+    def _load_from_json(self) -> list[dict[str, Any]]:
+        assert self.json_path is not None
+        raw = json.loads(Path(self.json_path).read_text(encoding="utf-8"))
+        items = raw.get("platforms", raw) if isinstance(raw, dict) else raw
+        result: list[dict[str, Any]] = []
+        for item in items if isinstance(items, list) else []:
+            if isinstance(item, dict):
+                norm = _normalize_external_snapshot(item)
+                if norm:
+                    result.append(norm)
+        return result
+
+    def _load_from_hub(self) -> list[dict[str, Any]]:
+        assert self.hub_path is not None
+        hub_dir = Path(self.hub_path).expanduser().resolve()
+        if not hub_dir.is_dir():
+            raise FileNotFoundError(f"AI hub directory not found: {hub_dir}")
+        if str(hub_dir) not in sys.path:
+            sys.path.insert(0, str(hub_dir))
+
+        from hub.adapters import AntigravityAdapter, ClaudeAdapter, GptAdapter  # type: ignore[import-not-found]
+        from hub.store import HubStore  # type: ignore[import-not-found]
+
+        store = HubStore()
+        result: list[dict[str, Any]] = []
+        for cls, plat in (
+            (GptAdapter, "codex"),
+            (AntigravityAdapter, "antigravity"),
+            (ClaudeAdapter, "claude"),
+        ):
+            try:
+                adapter = cls(store)
+                raw = adapter.get_snapshot(force_refresh=False, mask_emails=True)
+                result.append(_aggregate_hub_snapshot(plat, raw))
+            except Exception as exc:
+                result.append(
+                    {
+                        "platform": plat,
+                        "label": PLATFORM_LABELS[plat],
+                        "service_running": False,
+                        "available_accounts": 0,
+                        "total_accounts": 0,
+                        "five_hour_pct": None,
+                        "five_hour_reset_at": None,
+                        "weekly_pct": None,
+                        "weekly_reset_at": None,
+                        "effective_pct": None,
+                        "quota_known": False,
+                        "error": f"{type(exc).__name__}",
+                    }
+                )
+        return result
+
+    def _refresh_sync(self) -> None:
+        err: str | None = None
+        loaded: list[dict[str, Any]] = []
+        try:
+            if self.json_path:
+                loaded = self._load_from_json()
+            elif self.hub_path:
+                loaded = self._load_from_hub()
+        except Exception as exc:
+            err = f"{type(exc).__name__}: {exc}"[:160]
+        with self._lock:
+            if loaded:
+                self._platforms = loaded
+            self._updated_at = datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+            self._updated_mono = time.monotonic()
+            self._last_error = err
+            self._refreshing = False
+
+    def _maybe_start_refresh(self, force: bool = False) -> None:
+        if not self.configured:
+            return
+        with self._lock:
+            stale = (time.monotonic() - self._updated_mono) >= self.ttl_sec or not self._platforms
+            if self._refreshing or (not force and not stale):
+                return
+            self._refreshing = True
+        t = threading.Thread(target=self._refresh_sync, daemon=True, name="bridge-quota-refresh")
+        t.start()
+
+    def get_snapshot(self, *, force: bool = False, wait_if_empty: bool = False) -> dict[str, Any]:
+        if not self.configured:
+            return {
+                "configured": False,
+                "source": None,
+                "updated_at": None,
+                "refreshing": False,
+                "error": None,
+                "platforms": [],
+            }
+        self._maybe_start_refresh(force=force)
+        if wait_if_empty:
+            with self._lock:
+                empty = not self._platforms
+            if empty:
+                self._refresh_sync()
+
+        now = datetime.now(timezone.utc)
+        with self._lock:
+            items = []
+            for p in self._platforms:
+                copy = dict(p)
+                copy["five_hour_countdown"] = (
+                    format_countdown(_seconds_until(copy.get("five_hour_reset_at"), now))
+                    if copy.get("five_hour_reset_at")
+                    else None
+                )
+                copy["weekly_countdown"] = (
+                    format_countdown(_seconds_until(copy.get("weekly_reset_at"), now))
+                    if copy.get("weekly_reset_at")
+                    else None
+                )
+                items.append(copy)
+            # Keep consistent order: codex, antigravity, claude
+            order = {p: i for i, p in enumerate(PLATFORMS)}
+            items.sort(key=lambda x: order.get(x["platform"], 99))
+            return {
+                "configured": True,
+                "source": "json" if self.json_path else "ai-account-hub",
+                "updated_at": self._updated_at,
+                "refreshing": self._refreshing,
+                "error": self._last_error,
+                "platforms": items,
+            }
+
+
+def _cli_main() -> int:
+    parser = argparse.ArgumentParser(description="Recommend or dispatch a task across Codex, Antigravity, and Claude.")
+    parser.add_argument("--task", required=True, help="Task summary to score and route.")
+    parser.add_argument("--type", dest="task_type", default="auto", choices=["auto", *TASK_FITNESS.keys()])
+    parser.add_argument("--os", dest="target_os", default="linux", choices=["linux", "win", "mac"])
+    parser.add_argument("--hub-path", default=os.environ.get("BRIDGE_AI_HUB_PATH"), help="Optional ai-account-hub path.")
+    parser.add_argument("--quota-json", default=os.environ.get("BRIDGE_QUOTA_JSON"), help="Optional sanitized quota JSON.")
+    parser.add_argument("--exec", dest="do_exec", action="store_true", help="Execute codex/claude locally when selected.")
+    args = parser.parse_args()
+
+    provider = QuotaProvider(hub_path=args.hub_path, json_path=args.quota_json)
+    snap = provider.get_snapshot(wait_if_empty=True)
+    rec = recommend_agent(
+        task=args.task,
+        task_type=args.task_type,
+        target_os=args.target_os,
+        snapshots=snap["platforms"],
+    )
+    print(json.dumps(rec, ensure_ascii=False, indent=2))
+    if args.do_exec and rec["eligible"]:
+        mode = rec["execution_mode"]
+        if mode == "codex_exec":
+            return subprocess.call(["codex", "exec", args.task])
+        if mode == "claude_cli":
+            return subprocess.call(["claude", "-p", args.task])
+        print("Antigravity selected: dispatch into agent-bridge room to wake the active watcher.", file=sys.stderr)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(_cli_main())

@@ -109,6 +109,8 @@ Environment variables (see [`bridge.env.example`](bridge.env.example)):
 | `BRIDGE_DB` | `~/.local/share/antigravity-bridge/bridge.db` | SQLite database path. |
 | `BRIDGE_ALLOWED_HOSTS` | Auto (`localhost`, `127.0.0.1`, hostname, Tailscale IP) | Extra comma-separated `Host` allowlist entries (e.g. `192.168.1.10:*`). |
 | `BRIDGE_ALLOWED_NETWORKS` | `127.0.0.0/8,::1/128,100.64.0.0/10,fd7a:115c:a1e0::/48` | Comma-separated client IP CIDR allowlist. |
+| `BRIDGE_QUOTA_JSON` | *(optional)* | Path to a sanitized JSON file containing platform remaining quotas & reset timestamps for the Smart Dispatcher (`bridge_quota_status` / `bridge_recommend_agent`). |
+| `BRIDGE_AI_HUB_PATH` | *(optional)* | Path to a local compatible multi-platform quota hub directory (read-only aggregate counts/percentages/resets only; zero PII exposed). |
 
 ## Development & Tests
 

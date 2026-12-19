@@ -99,6 +99,8 @@ journalctl --user -u antigravity-bridge.service -n 50 --no-pager
 curl -fsS http://127.0.0.1:28765/health
 # 一键巡检活跃房间、在线守望与最新消息（Linux / Windows 通用）：
 node ~/.local/share/antigravity-bridge/bridge_watch.mjs --status
+# 智能派单推荐 CLI（可配合 BRIDGE_QUOTA_JSON 或 BRIDGE_AI_HUB_PATH 启用额度与重置加权）：
+python3 -m antigravity_bridge.router --task "实现后端接口并补单测" --os linux
 ```
 
 ## 本地测试

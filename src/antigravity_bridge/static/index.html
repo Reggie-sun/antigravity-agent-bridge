@@ -119,8 +119,54 @@
               </svg>
               <input type="search" id="fleetSearch" placeholder="搜索仓库、分支或任务 (/)" autocomplete="off" />
             </label>
+
+            <button type="button" class="btn-secondary" id="toggleDispatchBtn" aria-expanded="false" aria-controls="dispatchPanel">
+              <svg viewBox="0 0 18 18" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M3 9h12M10 4l5 5-5 5" />
+              </svg>
+              <span>智能派单</span>
+            </button>
           </div>
         </div>
+
+        <!-- Compact Live Quota & Reset Strip (auto-shown when quota provider is configured) -->
+        <section class="quota-strip" id="quotaStrip" aria-label="三平台实时额度与重置倒计时" hidden>
+          <div class="quota-cards" id="quotaCards"></div>
+        </section>
+
+        <!-- Collapsible Smart Dispatch Panel -->
+        <section class="dispatch-panel" id="dispatchPanel" aria-label="智能派单评分器" hidden>
+          <form class="dispatch-form" id="dispatchForm">
+            <input
+              type="text"
+              id="dispatchTaskInput"
+              placeholder="输入任务描述，自动按适配度 × 剩余额度 × 重置时间推荐 CLI…"
+              autocomplete="off"
+            />
+            <select id="dispatchTypeSelect" aria-label="任务类型">
+              <option value="auto" selected>自动识别</option>
+              <option value="backend">后端开发</option>
+              <option value="refactor">重构迁移</option>
+              <option value="test">单测回归</option>
+              <option value="debug">排障修复</option>
+              <option value="frontend">前端界面</option>
+              <option value="ui">视觉设计</option>
+              <option value="browser">浏览器实测</option>
+              <option value="orchestrate">全局统筹</option>
+              <option value="review">代码审查</option>
+              <option value="architecture">架构设计</option>
+              <option value="docs">文档规范</option>
+            </select>
+            <select id="dispatchOsSelect" aria-label="目标系统">
+              <option value="linux" selected>Linux</option>
+              <option value="win">Windows</option>
+              <option value="mac">macOS</option>
+            </select>
+            <button type="submit" class="btn-primary" id="dispatchRecommendBtn">智能推荐</button>
+            <button type="button" class="btn-ghost" id="closeDispatchBtn">收起</button>
+          </form>
+          <div class="dispatch-result" id="dispatchResult" hidden></div>
+        </section>
 
         <div class="overview-empty" id="overviewEmpty" hidden>
           <div class="empty-graphic" aria-hidden="true" id="emptyGraphic"></div>

@@ -490,5 +490,152 @@ class TestHttpMcpEndpoint(unittest.TestCase):
                 store.close()
 
 
+class TestSmartRouter(unittest.TestCase):
+    def test_infer_and_fitness_routing(self) -> None:
+        from datetime import datetime, timedelta, timezone
+        from antigravity_bridge.router import infer_task_type, recommend_agent
+
+        self.assertEqual(infer_task_type("重构后端 SQLite 锁并补接口"), "refactor")
+        self.assertEqual(infer_task_type("实现后端 SQLite 锁并补接口"), "backend")
+        self.assertEqual(infer_task_type("优化前端卡片视觉排版"), "ui")
+        self.assertEqual(infer_task_type("浏览器端 E2E 截图验收"), "browser")
+        self.assertEqual(infer_task_type("对本次 PR diff 做代码审查"), "review")
+
+        now = datetime.now(timezone.utc)
+        far_reset = (now + timedelta(days=5)).isoformat()
+        equal_snaps = [
+            {
+                "platform": p,
+                "service_running": True,
+                "available_accounts": 1,
+                "total_accounts": 2,
+                "five_hour_pct": 80.0,
+                "five_hour_reset_at": (now + timedelta(hours=4)).isoformat(),
+                "weekly_pct": 80.0,
+                "weekly_reset_at": far_reset,
+            }
+            for p in ("codex", "antigravity", "claude")
+        ]
+
+        rec_be = recommend_agent(task="重构后端 SQLite 接口", target_os="win", snapshots=equal_snaps, now=now)
+        self.assertEqual(rec_be["recommended_platform"], "codex")
+        self.assertEqual(rec_be["recommended_sender"], "win-codex")
+
+        rec_fe = recommend_agent(task="优化前端页面组件与交互", target_os="linux", snapshots=equal_snaps, now=now)
+        self.assertEqual(rec_fe["recommended_platform"], "antigravity")
+        self.assertEqual(rec_fe["recommended_sender"], "linux")
+
+        rec_rev = recommend_agent(task="代码审查与安全审计", target_os="linux", snapshots=equal_snaps, now=now)
+        self.assertEqual(rec_rev["recommended_platform"], "claude")
+        self.assertEqual(rec_rev["recommended_sender"], "linux-claude")
+
+    def test_burn_before_reset_and_low_quota_circuit_breaker(self) -> None:
+        from datetime import datetime, timedelta, timezone
+        from antigravity_bridge.router import recommend_agent
+
+        now = datetime.now(timezone.utc)
+        # Case 1: Backend task where Codex is low (<10%) -> Antigravity beats Codex
+        low_codex = [
+            {"platform": "codex", "service_running": True, "available_accounts": 1, "total_accounts": 2, "weekly_pct": 5.0, "weekly_reset_at": (now + timedelta(days=3)).isoformat()},
+            {"platform": "antigravity", "service_running": True, "available_accounts": 1, "total_accounts": 2, "weekly_pct": 70.0, "weekly_reset_at": (now + timedelta(days=5)).isoformat()},
+            {"platform": "claude", "service_running": True, "available_accounts": 0, "total_accounts": 2, "weekly_pct": None, "weekly_reset_at": None},
+        ]
+        rec_cb = recommend_agent(task="实现后端接口", snapshots=low_codex, now=now)
+        self.assertEqual(rec_cb["recommended_platform"], "antigravity")
+
+        # Case 2: General task where Claude resets in 12h with 70% weekly left -> burn_before_reset wins!
+        burn_snaps = [
+            {"platform": "codex", "service_running": True, "available_accounts": 1, "total_accounts": 1, "weekly_pct": 75.0, "weekly_reset_at": (now + timedelta(days=6)).isoformat()},
+            {"platform": "antigravity", "service_running": True, "available_accounts": 1, "total_accounts": 1, "weekly_pct": 75.0, "weekly_reset_at": (now + timedelta(days=6)).isoformat()},
+            {"platform": "claude", "service_running": True, "available_accounts": 1, "total_accounts": 1, "weekly_pct": 70.0, "weekly_reset_at": (now + timedelta(hours=12)).isoformat()},
+        ]
+        rec_burn = recommend_agent(task="整理下周计划", task_type="general", snapshots=burn_snaps, now=now)
+        self.assertEqual(rec_burn["recommended_platform"], "claude")
+        self.assertIn("burn_before_reset", rec_burn["candidates"][0]["flags"])
+
+    def test_pii_stripping_and_dispatch_http_endpoints(self) -> None:
+        import json
+        from datetime import datetime, timedelta, timezone
+        from antigravity_bridge.router import QuotaProvider, _aggregate_hub_snapshot
+
+        agg = _aggregate_hub_snapshot(
+            "codex",
+            {
+                "summary": {"service_running": True},
+                "accounts": [
+                    {
+                        "id": "secret-id",
+                        "email": "user@example.com",
+                        "masked_email": "u***@example.com",
+                        "alias": "private-alias",
+                        "name": "Private Name",
+                        "status": "available",
+                        "enabled": True,
+                        "paused": False,
+                        "five_hour": {"remaining_percent": 65.0, "resets_at": "2026-12-20T00:00:00Z"},
+                        "weekly": {"remaining_percent": 40.0, "resets_at": "2026-12-23T00:00:00Z"},
+                    }
+                ],
+            },
+        )
+        dumped = json.dumps(agg)
+        for forbidden in ("example.com", "secret-id", "private-alias", "Private Name"):
+            self.assertNotIn(forbidden, dumped)
+
+        token = "testtoken_0123456789abcdef"
+        with tempfile.TemporaryDirectory() as tmpdir:
+            qfile = Path(tmpdir) / "quota.json"
+            now = datetime.now(timezone.utc)
+            qfile.write_text(
+                json.dumps(
+                    {
+                        "platforms": [
+                            {"platform": "codex", "service_running": True, "available_accounts": 1, "total_accounts": 2, "weekly_pct": 85.0, "weekly_reset_at": (now + timedelta(days=2)).isoformat()},
+                            {"platform": "antigravity", "service_running": True, "available_accounts": 1, "total_accounts": 3, "five_hour_pct": 60.0, "five_hour_reset_at": (now + timedelta(minutes=25)).isoformat(), "weekly_pct": 55.0, "weekly_reset_at": (now + timedelta(days=4)).isoformat()},
+                            {"platform": "claude", "service_running": True, "available_accounts": 1, "total_accounts": 2, "five_hour_pct": 95.0, "five_hour_reset_at": (now + timedelta(hours=3)).isoformat(), "weekly_pct": 90.0, "weekly_reset_at": (now + timedelta(days=5)).isoformat()},
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            qp = QuotaProvider(json_path=str(qfile), ttl_sec=60)
+            qp.get_snapshot(wait_if_empty=True)
+            app, store = build_app(
+                db_path=Path(tmpdir) / "bridge.db",
+                token=token,
+                allowed_hosts=["testserver", "testserver:*", "127.0.0.1:*"],
+                quota_provider=qp,
+            )
+            try:
+                with TestClient(app, client=("127.0.0.1", 50000)) as client:
+                    r_q = client.get("/api/quota")
+                    self.assertEqual(r_q.status_code, 200)
+                    self.assertTrue(r_q.json()["configured"])
+                    self.assertEqual(len(r_q.json()["platforms"]), 3)
+
+                    r_nocsrf = client.post("/api/dispatch/recommend", json={"task": "build API"})
+                    self.assertEqual(r_nocsrf.status_code, 403)
+
+                    r_rec = client.post(
+                        "/api/dispatch/recommend",
+                        headers={"X-Bridge-UI": "1"},
+                        json={"task": "重构后端 SQLite 锁", "target_os": "linux"},
+                    )
+                    self.assertEqual(r_rec.status_code, 200)
+                    self.assertEqual(r_rec.json()["recommended_platform"], "codex")
+
+                    r_send = client.post(
+                        "/api/dispatch/send",
+                        headers={"X-Bridge-UI": "1"},
+                        json={"task": "重构后端 SQLite 锁", "room": "demo:feat/router", "target_os": "linux"},
+                    )
+                    self.assertEqual(r_send.status_code, 200)
+                    self.assertEqual(r_send.json()["routing"]["recommended_sender"], "linux-codex")
+                    detail = client.get("/api/room?name=demo:feat/router").json()
+                    self.assertEqual(detail["messages"][0]["meta"]["routing"]["platform"], "codex")
+            finally:
+                store.close()
+
+
 if __name__ == "__main__":
     unittest.main()
