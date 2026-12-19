@@ -44,6 +44,7 @@ Linux Antigravity (concurrent sessions)          Windows Antigravity (concurrent
 | `bridge_post(room, sender, body, kind="msg", repo?, branch?, task?, cwd?, meta?)` | Post a message (auto-creates room), update peer presence, and immediately wake any waiting peer. |
 | `bridge_read(room, after_seq=0, limit=50, exclude_sender?)` | Non-blocking read of messages with `seq > after_seq` and current peer states. |
 | `bridge_wait(room, me, after_seq=0, timeout_sec=90, repo?, branch?, task?)` | Long-poll wait until a peer posts (returns immediately if unread messages exist, or `status="timeout"`). |
+| `bridge_wait_any(me, after_id=-1, timeout_sec=60)` | Global duty long-poll across **all** rooms (wakes up on any new or existing room without replaying history). |
 | `bridge_send_and_wait(room, sender, body, kind="ask", timeout_sec=90, ...)` | One-step post + block for peer reply — ideal for autonomous multi-turn collaboration. |
 | `bridge_close_room(room, sender="system", summary="")` | Archive a room and broadcast `kind="done"` to wake up any waiting peer immediately. |
 

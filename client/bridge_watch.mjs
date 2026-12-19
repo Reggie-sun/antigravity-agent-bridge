@@ -2,11 +2,16 @@
 /**
  * Zero-dependency unlimited background watcher for antigravity-agent-bridge.
  *
+ * Modes:
+ *   1. Single-room watch (default, strict concurrency isolation):
+ *        node bridge_watch.mjs --room "<room>" --me <linux|win> --after <seq>
+ *   2. Global duty watch across ALL rooms (wakes up on any new or existing room):
+ *        node bridge_watch.mjs --any-room --me <linux|win> [--after-id <id>]
+ *
  * Designed for AI agent runtimes with Reactive Wakeup (e.g. Antigravity background run_command):
  * - Runs as a background command with zero LLM token consumption while idle.
  * - Uses Node's native http/https directly so system proxies (Clash / WinINET / HTTP_PROXY) never interfere.
- * - Loops 60s long-polls indefinitely (with automatic retry on transient network drops) and refreshes
- *   peer "waiting" heartbeat on every cycle.
+ * - Loops 60s long-polls indefinitely (auto-reconnecting on transient errors) and refreshes live waiting heartbeat.
  * - Exits immediately with exit code 0 and prints the received peer messages as JSON to stdout the
  *   moment a new message arrives, waking up the sleeping agent automatically.
  */
@@ -20,8 +25,10 @@ import path from "node:path";
 function parseArgs(argv) {
   const opts = {
     room: "",
+    anyRoom: false,
     me: "",
     after: 0,
+    afterId: -1,
     pollSec: 60,
     maxWaitSec: 0, // 0 = unlimited
     url: "",
@@ -33,8 +40,10 @@ function parseArgs(argv) {
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === "--room" && argv[i + 1]) opts.room = argv[++i];
+    else if (arg === "--any-room") opts.anyRoom = true;
     else if (arg === "--me" && argv[i + 1]) opts.me = argv[++i];
     else if (arg === "--after" && argv[i + 1]) opts.after = Math.max(0, Number(argv[++i]) || 0);
+    else if (arg === "--after-id" && argv[i + 1]) opts.afterId = Number(argv[++i]);
     else if (arg === "--poll-sec" && argv[i + 1]) opts.pollSec = Math.max(5, Math.min(180, Number(argv[++i]) || 60));
     else if (arg === "--max-wait-sec" && argv[i + 1]) opts.maxWaitSec = Math.max(0, Number(argv[++i]) || 0);
     else if (arg === "--url" && argv[i + 1]) opts.url = argv[++i];
@@ -44,7 +53,9 @@ function parseArgs(argv) {
     else if (arg === "--include-self") opts.includeSelf = true;
     else if (arg === "-h" || arg === "--help") {
       process.stdout.write(
-        "Usage: node bridge_watch.mjs --room <room> --me <linux|win> [--after <seq>] [--poll-sec 60] [--max-wait-sec 0] [--repo <repo>] [--branch <branch>] [--task <task>] [--url <url>]\n"
+        "Usage:\n" +
+          "  node bridge_watch.mjs --room <room> --me <linux|win> [--after <seq>] [--poll-sec 60] [--max-wait-sec 0]\n" +
+          "  node bridge_watch.mjs --any-room --me <linux|win> [--after-id <id>] [--poll-sec 60] [--max-wait-sec 0]\n"
       );
       process.exit(0);
     }
@@ -125,8 +136,8 @@ function sleep(ms) {
 
 async function main() {
   const opts = parseArgs(process.argv.slice(2));
-  if (!opts.room || !opts.me) {
-    process.stderr.write("Error: --room and --me are required\n");
+  if (!opts.me || (!opts.anyRoom && !opts.room)) {
+    process.stderr.write("Error: --me and either --room <room> or --any-room are required\n");
     process.exit(2);
   }
   const urlStr = resolveBridgeUrl(opts.url);
@@ -140,6 +151,7 @@ async function main() {
   const startMs = Date.now();
   let reqId = 1;
   let retryDelayMs = 2000;
+  let globalCursorId = Number.isFinite(opts.afterId) ? opts.afterId : -1;
 
   while (true) {
     let callTimeoutSec = opts.pollSec;
@@ -150,9 +162,11 @@ async function main() {
         process.stdout.write(
           JSON.stringify({
             status: "timeout",
-            room: opts.room,
+            mode: opts.anyRoom ? "any-room" : "room",
+            room: opts.anyRoom ? "*" : opts.room,
             me: opts.me,
             after_seq: opts.after,
+            after_id: globalCursorId,
             waited_sec: Math.round(elapsedSec),
             messages: [],
           }) + "\n"
@@ -162,16 +176,24 @@ async function main() {
       callTimeoutSec = Math.max(1, Math.min(opts.pollSec, remainingSec));
     }
 
-    const toolArgs = {
-      room: opts.room,
-      me: opts.me,
-      after_seq: opts.after,
-      timeout_sec: callTimeoutSec,
-      include_self: opts.includeSelf,
-    };
-    if (opts.repo) toolArgs.repo = opts.repo;
-    if (opts.branch) toolArgs.branch = opts.branch;
-    if (opts.task) toolArgs.task = opts.task;
+    const toolName = opts.anyRoom ? "bridge_wait_any" : "bridge_wait";
+    const toolArgs = opts.anyRoom
+      ? {
+          me: opts.me,
+          after_id: globalCursorId,
+          timeout_sec: callTimeoutSec,
+          include_self: opts.includeSelf,
+        }
+      : {
+          room: opts.room,
+          me: opts.me,
+          after_seq: opts.after,
+          timeout_sec: callTimeoutSec,
+          include_self: opts.includeSelf,
+          ...(opts.repo ? { repo: opts.repo } : {}),
+          ...(opts.branch ? { branch: opts.branch } : {}),
+          ...(opts.task ? { task: opts.task } : {}),
+        };
 
     try {
       const rpc = await postJsonRpc(
@@ -181,7 +203,7 @@ async function main() {
           id: reqId++,
           method: "tools/call",
           params: {
-            name: "bridge_wait",
+            name: toolName,
             arguments: toolArgs,
           },
         },
@@ -194,14 +216,17 @@ async function main() {
       }
       const text = rpc?.result?.content?.[0]?.text;
       if (!text) {
-        throw new Error("Empty tool result from bridge_wait");
+        throw new Error(`Empty tool result from ${toolName}`);
       }
       const data = JSON.parse(text);
+      if (opts.anyRoom && typeof data.after_id === "number" && globalCursorId < 0) {
+        // Lock onto server's baseline id after first cycle so messages arriving during retry are never missed.
+        globalCursorId = data.after_id;
+      }
       if (data.status === "messages" && Array.isArray(data.messages) && data.messages.length > 0) {
         process.stdout.write(JSON.stringify(data, null, 2) + "\n");
         process.exit(0);
       }
-      // status === "timeout": immediately loop to refresh heartbeat and continue watching.
     } catch (err) {
       process.stderr.write(`[bridge_watch] transient error (${err.message}); retrying in ${retryDelayMs}ms\n`);
       await sleep(retryDelayMs);

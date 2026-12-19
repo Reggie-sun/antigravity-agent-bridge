@@ -150,6 +150,35 @@ class TestBridgeStoreConcurrency(unittest.IsolatedAsyncioTestCase):
         peer_names = {p["peer"] for p in rooms_after[0]["peers"]}
         self.assertEqual(peer_names, {"linux", "win"})
 
+    async def test_wait_any_room_wakes_on_new_room_and_tracks_global_watchers(self) -> None:
+        # Existing historical message must be skipped when after_id=-1
+        await self.store.post_message("old-room", sender="win", body="historical msg")
+
+        any_task = asyncio.create_task(
+            self.store.wait_any_room(me="linux", after_id=-1, timeout_sec=5)
+        )
+        await asyncio.sleep(0.05)
+
+        self.assertEqual(self.store.get_global_watchers(), ["linux"])
+        # Posting as self must not wake self
+        await self.store.post_message("self-room", sender="linux", body="my own note")
+        await asyncio.sleep(0.05)
+        self.assertFalse(any_task.done())
+
+        # Peer posting to a brand-new room wakes global watcher immediately
+        post_res = await self.store.post_message("brand-new-room", sender="win", body="need linux help", kind="ask")
+        self.assertEqual(post_res["global_watchers"], ["linux"])
+
+        res = await any_task
+        self.assertEqual(res["status"], "messages")
+        self.assertEqual(len(res["messages"]), 1)
+        self.assertEqual(res["messages"][0]["room"], "brand-new-room")
+        self.assertEqual(res["messages"][0]["body"], "need linux help")
+        self.assertGreater(res["latest_id"], res["after_id"])
+        # Internal __any__ room must never leak into list_rooms
+        all_room_names = [r["room"] for r in self.store.list_rooms(status="all")]
+        self.assertNotIn("__any__", all_room_names)
+
 
 class TestHttpMcpEndpoint(unittest.TestCase):
     def test_streamable_http_mcp_and_health(self) -> None:
@@ -208,6 +237,7 @@ class TestHttpMcpEndpoint(unittest.TestCase):
                             "bridge_post",
                             "bridge_read",
                             "bridge_wait",
+                            "bridge_wait_any",
                             "bridge_send_and_wait",
                             "bridge_close_room",
                         }.issubset(tool_names)

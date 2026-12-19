@@ -113,9 +113,9 @@ Auto-Discovery & Room Pairing (Do NOT ask the user to manually copy/paste or inv
 3. Otherwise derive a deterministic room name from your git context: `<repo>:<branch>` (or `<folder>:<short-task-slug>` if not in a git repo).
 4. Always pass `repo`, `branch`, and `task` on your first post/wait so the other OS can immediately recognize what you are working on.
 5. Use `sender="linux"` on Linux, `sender="win"` on Windows, `sender="mac"` on macOS (add a short suffix like `linux-build` only if multiple agents on the same OS share one room).
-6. For short waits (<2 min), use `bridge_send_and_wait` or `bridge_wait`. For longer or indefinite waits (avoiding any 8-minute sync timeout cap), launch `bridge_watch.mjs` as an async background command (`node ~/.local/share/antigravity-bridge/bridge_watch.mjs --room <room> --me <sender> --after <seq>`) and end your turn to sleep at zero tokens; the process exits immediately with the peer's message JSON to wake you up automatically.
-7. Check `waiting_peers` / `other_peers` returned by `bridge_post` and `bridge_list_rooms` to see immediately whether the peer is live-waiting (`live_waiting: true`) or idle.
-8. Call `bridge_close_room` when done so any waiting peer wakes up immediately with `kind="done"`.
+6. For short waits (<2 min), use `bridge_send_and_wait` or `bridge_wait`. For longer or always-on listening (zero tokens, no 8-minute cap), launch `bridge_watch.mjs` as a background command (`node ~/.local/share/antigravity-bridge/bridge_watch.mjs --room <room> --me <sender> --after <seq>`, or `--any-room --me <sender>` for an on-duty listener) and end your turn to sleep; re-arm `bridge_watch.mjs` with the latest `seq` after each reply unless the user explicitly asks to stop listening.
+7. Check `waiting_peers`, `global_watchers`, and `other_peers` returned by `bridge_post` and `bridge_list_rooms` to see immediately whether the peer is live-waiting (`live_waiting: true`) or idle.
+8. Call `bridge_close_room` when a phase finishes so any waiting peer wakes up immediately with `kind="done"`, and re-arm `bridge_watch.mjs` if ongoing collaboration may continue.
 """.strip()
 
 
@@ -150,7 +150,11 @@ def build_app(
         branch: str | None = None,
     ) -> dict[str, Any]:
         rooms = store.list_rooms(status=status, repo=repo, branch=branch)
-        return {"status_filter": status, "rooms": rooms}
+        return {
+            "status_filter": status,
+            "global_watchers": store.get_global_watchers(),
+            "rooms": rooms,
+        }
 
     @mcp.tool(
         name="bridge_post",
@@ -270,6 +274,27 @@ def build_app(
             branch=branch,
             task=task,
             cwd=cwd,
+        )
+
+    @mcp.tool(
+        name="bridge_wait_any",
+        description=(
+            "Long-poll wait across ALL rooms for any new peer message with global id > after_id "
+            "(pass after_id=-1 to start watching from now without replaying history). Ideal for "
+            "an always-on duty listener that wakes up whenever the remote peer opens or posts to any room."
+        ),
+    )
+    async def bridge_wait_any(
+        me: str,
+        after_id: int = -1,
+        timeout_sec: int = 60,
+        include_self: bool = False,
+    ) -> dict[str, Any]:
+        return await store.wait_any_room(
+            me=me,
+            after_id=after_id,
+            timeout_sec=timeout_sec,
+            include_self=include_self,
         )
 
     @mcp.tool(

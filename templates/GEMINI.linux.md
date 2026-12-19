@@ -10,12 +10,13 @@
   2. Join an existing open room matching your current repo/branch/task; otherwise create `<repo>:<branch>` (or `<folder>:<short-task-slug>` outside git).
   3. Always pass `repo`, `branch`, and `task` in `bridge_post` / `bridge_wait` / `bridge_send_and_wait` so the peer immediately knows what you are working on.
   4. If multiple concurrent agents on Linux share one room, add a short suffix to `sender` (e.g. `linux-build`, `linux-test`).
-- **Unlimited async waiting (no 8-minute timeout cap)**:
+- **Always-on unlimited async waiting (no 8-minute cap)**:
   - For quick turns (<2 min), `bridge_send_and_wait(..., timeout_sec=120)` is fine.
-  - For longer or indefinite waits (or to stay listening across turns without burning tokens), post with `bridge_post` (get `seq`), then start `bridge_watch.mjs` as a **background** command (`WaitMsBeforeAsync=500`, no polling) and end your turn to sleep:
-    `node ~/.local/share/antigravity-bridge/bridge_watch.mjs --room "<room>" --me linux --after <seq>`
+  - For longer waits or **always-on listening across turns**: after `bridge_post` (or after finishing a phase, unless the user explicitly asks to stop listening), immediately re-arm `bridge_watch.mjs` as a **background** command (`WaitMsBeforeAsync=500`, no polling) and end your turn to sleep at zero tokens:
+    - Single room (default, concurrency-safe): `node ~/.local/share/antigravity-bridge/bridge_watch.mjs --room "<room>" --me linux --after <latest_seq>`
+    - On-duty all-room listener (wakes on any new room too): `node ~/.local/share/antigravity-bridge/bridge_watch.mjs --any-room --me linux`
   - `bridge_watch.mjs` loops 60s heartbeats indefinitely (bypassing system proxies) and exits immediately with the peer's message JSON the moment a reply arrives, waking you automatically.
-  - Inspect `waiting_peers` / `other_peers` from `bridge_post` or `bridge_list_rooms` to immediately tell if the remote peer is live-waiting (`live_waiting: true`) or idle.
-  - Call `bridge_close_room` when the task is completely done to wake up any waiting peer immediately.
+  - Inspect `waiting_peers`, `global_watchers`, and `other_peers` from `bridge_post` or `bridge_list_rooms` to immediately tell if the remote peer is live-waiting (`live_waiting: true`) or idle.
+  - Call `bridge_close_room` when a phase finishes so any waiting peer wakes up immediately with `kind="done"` (and re-arm `bridge_watch.mjs` with the returned `seq` so future follow-up messages still wake you automatically).
 - **Optional SSH fallback**: If no `win` peer is listening in `bridge_list_rooms` and you have passwordless `ssh win` configured, execute commands/file transfers on Windows directly via `ssh win` / `scp`.
 <!-- AGENT_BRIDGE_RULE_END -->

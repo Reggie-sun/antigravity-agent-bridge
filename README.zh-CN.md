@@ -40,7 +40,8 @@ Linux Antigravity (并发多窗口)              Windows Antigravity (并发多�
 | `bridge_list_rooms` | 列出活跃房间（含 `repo`、`branch`、`task`、在线 `peers`、最新 `seq` 和预览），自动发现对应任务 |
 | `bridge_post` | 向房间发消息（自动建房）、刷新本端状态并立刻唤醒等待中的对端 |
 | `bridge_read` | 非阻塞读取 `seq > after_seq` 的新消息与房间状态 |
-| `bridge_wait` | 长轮询等待对端回复（已有未读立刻返回，超时返回 `status="timeout"`） |
+| `bridge_wait` | 长轮询等待单房间对端回复（已有未读立刻返回，超时返回 `status="timeout"`） |
+| `bridge_wait_any` | 全局值班长轮询，跨**所有房间**守望（对端新开房间或发新消息立刻唤醒，配合 `bridge_watch.mjs --any-room`） |
 | `bridge_send_and_wait` | 发消息并立刻阻塞等对端回复，一步完成多轮往返对接 |
 | `bridge_close_room` | 归档关闭房间并广播 `kind="done"`，立刻唤醒还在等待的对端 |
 

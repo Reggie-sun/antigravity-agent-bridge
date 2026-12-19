@@ -81,6 +81,7 @@ class BridgeStore:
         self._lock = threading.Lock()
         self._cond_lock = threading.Lock()
         self._room_conditions: dict[str, asyncio.Condition] = {}
+        self._global_condition: asyncio.Condition | None = None
         self._conn = sqlite3.connect(
             str(self.db_path),
             check_same_thread=False,
@@ -167,10 +168,19 @@ class BridgeStore:
                 self._room_conditions[room] = cond
             return cond
 
+    def _get_global_condition(self) -> asyncio.Condition:
+        with self._cond_lock:
+            if self._global_condition is None:
+                self._global_condition = asyncio.Condition()
+            return self._global_condition
+
     async def _notify_room(self, room: str) -> None:
         cond = self._get_condition(room)
         async with cond:
             cond.notify_all()
+        gcond = self._get_global_condition()
+        async with gcond:
+            gcond.notify_all()
 
     @staticmethod
     def _row_to_message(row: sqlite3.Row) -> dict[str, Any]:
@@ -178,7 +188,7 @@ class BridgeStore:
             meta = json.loads(row["meta_json"]) if row["meta_json"] else {}
         except json.JSONDecodeError:
             meta = {}
-        return {
+        item: dict[str, Any] = {
             "seq": row["seq"],
             "room": row["room"],
             "sender": row["sender"],
@@ -187,6 +197,9 @@ class BridgeStore:
             "meta": meta,
             "created_at": row["created_at"],
         }
+        if "id" in row.keys():
+            item["id"] = row["id"]
+        return item
 
     def _upsert_peer_in_tx(
         self,
@@ -331,6 +344,8 @@ class BridgeStore:
                 ).fetchall()
             result: list[dict[str, Any]] = []
             for r in rows:
+                if r["name"] == "__any__":
+                    continue
                 if repo_filter and repo_filter not in r["repo"].lower() and repo_filter not in r["name"].lower():
                     continue
                 if branch_filter and branch_filter not in r["branch"].lower() and branch_filter not in r["name"].lower():
@@ -491,6 +506,15 @@ class BridgeStore:
                     """,
                     (clean_room, clean_sender),
                 ).fetchall()
+                global_watcher_rows = self._conn.execute(
+                    """
+                    SELECT peer, os, repo, branch, cwd, task, state, last_seen
+                    FROM peers
+                    WHERE room = '__any__' AND peer != ?
+                    ORDER BY last_seen DESC
+                    """,
+                    (clean_sender,),
+                ).fetchall()
                 self._conn.execute("COMMIT")
             except Exception:
                 self._conn.execute("ROLLBACK")
@@ -498,6 +522,7 @@ class BridgeStore:
 
         other_peers = _enrich_peers(other_peer_rows)
         waiting_peers = [p["peer"] for p in other_peers if p["live_waiting"]]
+        global_watchers = [p["peer"] for p in _enrich_peers(global_watcher_rows) if p["live_waiting"]]
         return {
             "ok": True,
             "room": clean_room,
@@ -506,6 +531,7 @@ class BridgeStore:
             "kind": clean_kind,
             "created_at": now,
             "waiting_peers": waiting_peers,
+            "global_watchers": global_watchers,
             "other_peers": [
                 {
                     "peer": p["peer"],
@@ -738,3 +764,106 @@ class BridgeStore:
         res["room_status"] = "closed"
         res["summary"] = clean_summary
         return res
+
+    def get_global_watchers(self) -> list[str]:
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT peer, os, repo, branch, cwd, task, state, last_seen
+                FROM peers
+                WHERE room = '__any__'
+                ORDER BY last_seen DESC
+                """
+            ).fetchall()
+        return [p["peer"] for p in _enrich_peers(rows) if p["live_waiting"]]
+
+    def _read_any_sync(
+        self,
+        after_id: int,
+        limit: int = 50,
+        exclude_sender: str | None = None,
+    ) -> dict[str, Any]:
+        safe_limit = max(1, min(200, int(limit)))
+        clean_exclude = exclude_sender.strip() if exclude_sender else None
+        with self._lock:
+            latest_row = self._conn.execute(
+                "SELECT COALESCE(MAX(id), 0) AS max_id FROM messages"
+            ).fetchone()
+            latest_id = int(latest_row["max_id"]) if latest_row else 0
+            effective_after = latest_id if after_id < 0 else after_id
+            if clean_exclude:
+                rows = self._conn.execute(
+                    """
+                    SELECT id, room, seq, sender, kind, body, meta_json, created_at
+                    FROM messages
+                    WHERE id > ? AND room != '__any__' AND sender != ?
+                    ORDER BY id ASC
+                    LIMIT ?
+                    """,
+                    (effective_after, clean_exclude, safe_limit),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    """
+                    SELECT id, room, seq, sender, kind, body, meta_json, created_at
+                    FROM messages
+                    WHERE id > ? AND room != '__any__'
+                    ORDER BY id ASC
+                    LIMIT ?
+                    """,
+                    (effective_after, safe_limit),
+                ).fetchall()
+        return {
+            "after_id": effective_after,
+            "latest_id": latest_id,
+            "messages": [self._row_to_message(r) for r in rows],
+        }
+
+    async def wait_any_room(
+        self,
+        me: str,
+        after_id: int = -1,
+        timeout_sec: int = 60,
+        include_self: bool = False,
+        limit: int = 50,
+    ) -> dict[str, Any]:
+        clean_me = _clean_sender(me)
+        safe_timeout = max(1, min(240, int(timeout_sec)))
+        exclude = None if include_self else clean_me
+
+        self._touch_peer_sync(
+            room="__any__",
+            peer=clean_me,
+            state="waiting",
+            task="Global cross-room listener",
+        )
+        initial = self._read_any_sync(after_id=after_id, limit=limit, exclude_sender=exclude)
+        cursor_id = initial["after_id"]
+        if initial["messages"]:
+            initial["status"] = "messages"
+            self._touch_peer_sync(room="__any__", peer=clean_me, state="active")
+            return initial
+
+        gcond = self._get_global_condition()
+        deadline = time.monotonic() + safe_timeout
+        try:
+            while True:
+                snapshot = self._read_any_sync(after_id=cursor_id, limit=limit, exclude_sender=exclude)
+                if snapshot["messages"]:
+                    snapshot["status"] = "messages"
+                    return snapshot
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    snapshot["status"] = "timeout"
+                    return snapshot
+                try:
+                    async with gcond:
+                        snapshot = self._read_any_sync(after_id=cursor_id, limit=limit, exclude_sender=exclude)
+                        if snapshot["messages"]:
+                            snapshot["status"] = "messages"
+                            return snapshot
+                        await asyncio.wait_for(gcond.wait(), timeout=min(remaining, 30.0))
+                except asyncio.TimeoutError:
+                    continue
+        finally:
+            self._touch_peer_sync(room="__any__", peer=clean_me, state="active")
