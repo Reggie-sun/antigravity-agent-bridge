@@ -26,6 +26,8 @@
     sseStatusText: document.getElementById("sseStatusText"),
     offlineBanner: document.getElementById("offlineBanner"),
     retryConnectBtn: document.getElementById("retryConnectBtn"),
+    tailscaleAlertBanner: document.getElementById("tailscaleAlertBanner"),
+    recheckNetBtn: document.getElementById("recheckNetBtn"),
     metricOpen: document.getElementById("metricOpen"),
     metricWaiting: document.getElementById("metricWaiting"),
     metricAttention: document.getElementById("metricAttention"),
@@ -680,6 +682,29 @@
     };
   }
 
+  function isHostTailscaleOffline() {
+    const net = state.overview?.host_network;
+    return Boolean(net && net.tailscale_installed && !net.tailscale_online);
+  }
+
+  function effectiveRoomHealth(rawHealth, roomStatus) {
+    const base = rawHealth || { severity: "muted", label: roomStatus || "open", detail: "" };
+    if (
+      roomStatus === "open" &&
+      isHostTailscaleOffline() &&
+      (base.code === "peer_idle" || base.code === "peer_busy")
+    ) {
+      return {
+        ...base,
+        code: "host_tailscale_offline",
+        severity: "danger",
+        label: "本机断网",
+        detail: "本机 Tailscale 离线（未检测到 100.x 地址），远程对端无法回连",
+      };
+    }
+    return base;
+  }
+
   function renderTopMetrics() {
     const ov = state.overview;
     if (!ov) return;
@@ -688,6 +713,9 @@
     el.metricAttention.textContent = String(ov.attention_count ?? 0);
     el.metricAttentionWrap.setAttribute("data-alert", String((ov.attention_count ?? 0) > 0));
     el.metricMessages.textContent = String(ov.total_messages ?? 0);
+    if (el.tailscaleAlertBanner) {
+      el.tailscaleAlertBanner.hidden = !isHostTailscaleOffline();
+    }
   }
 
   function sortRoomsByPriority(rooms) {
@@ -754,7 +782,7 @@
 
     el.stageRoomTitle.textContent = d.room;
     el.topbarCrumbRoom.textContent = d.room;
-    const health = d.health || { severity: "ok", label: d.room_status, detail: "" };
+    const health = effectiveRoomHealth(d.health, d.room_status);
     el.stageHealthBadge.textContent = health.label;
     el.stageHealthBadge.setAttribute("data-severity", health.severity);
     el.stageTaskLine.textContent = d.task || "跨机协同任务";
@@ -1101,7 +1129,7 @@
     const btn = document.createElement("button");
     btn.type = "button";
     btn.className = "mission-card";
-    const health = r.health || { severity: "muted", label: r.status };
+    const health = effectiveRoomHealth(r.health, r.status);
     btn.setAttribute("data-severity", health.severity || "muted");
     btn.setAttribute("data-status", r.status || "open");
     btn.setAttribute("aria-label", `进入会话 ${r.room} 的协同舞台`);
@@ -1693,6 +1721,9 @@
 
     el.refreshBtn.addEventListener("click", () => fetchAll());
     el.retryConnectBtn.addEventListener("click", () => { connectSse(); fetchAll(); });
+    if (el.recheckNetBtn) {
+      el.recheckNetBtn.addEventListener("click", () => fetchAll());
+    }
     el.themeToggleBtn.addEventListener("click", () => {
       const cur = document.documentElement.getAttribute("data-theme") || "dark";
       applyTheme(cur === "dark" ? "light" : "dark", true);

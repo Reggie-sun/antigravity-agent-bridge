@@ -7,11 +7,15 @@ import ipaddress
 import json
 import logging
 import os
+import re
 import shutil
 import socket
 import subprocess
+import threading
+import time
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 from urllib.parse import urlparse
 
 import uvicorn
@@ -84,16 +88,192 @@ def detect_default_allowed_hosts() -> list[str]:
     return list(dict.fromkeys(hosts))
 
 
+def _parse_host_header(raw: str | None) -> tuple[str, str | None] | None:
+    """Parse an HTTP Host header into normalized (host, port_or_none), rejecting malformed input."""
+    if not raw:
+        return None
+    text = raw.strip()
+    if not text or any(ch.isspace() or ch in "/@\\" for ch in text):
+        return None
+    if text.startswith("["):
+        end = text.find("]")
+        if end <= 1:
+            return None
+        host = text[1:end].lower()
+        rest = text[end + 1 :]
+        if not rest:
+            return host, None
+        if rest.startswith(":") and rest[1:].isdigit():
+            return host, rest[1:]
+        return None
+    if text.count(":") == 1:
+        host, port = text.rsplit(":", 1)
+        if not host or not port.isdigit():
+            return None
+        return host.lower(), port
+    if ":" in text:
+        return None
+    return text.lower(), None
+
+
+def _matches_allowed_host_pattern(host: str, port: str | None, pattern: str) -> bool:
+    pat = pattern.strip().lower()
+    if not pat:
+        return False
+    if pat == "*":
+        return True
+    if pat.startswith("["):
+        end = pat.find("]")
+        if end <= 1:
+            return False
+        pat_host = pat[1:end]
+        rest = pat[end + 1 :]
+        if not rest or rest == ":*":
+            return host == pat_host
+        if rest.startswith(":"):
+            return host == pat_host and port == rest[1:]
+        return False
+    if pat.endswith(":*"):
+        return host == pat[:-2]
+    if ":" in pat:
+        pat_host, pat_port = pat.rsplit(":", 1)
+        return host == pat_host and port == pat_port
+    return host == pat
+
+
+def is_allowed_host_header(
+    host_header: str | None,
+    allowed_hosts: Sequence[str],
+    allowed_networks: Sequence[ipaddress.IPv4Network | ipaddress.IPv6Network] = DEFAULT_ALLOWED_NETWORKS,
+) -> bool:
+    """CIDR-aware DNS-rebinding Host validation.
+
+    Allows explicit host patterns (e.g. ``localhost:*``, ``myhost:*``) AND any numeric IP
+    literal belonging to ``allowed_networks`` (such as Tailscale ``100.64.0.0/10``) dynamically,
+    so a Tailscale interface starting or changing IP after server boot never causes HTTP 421.
+    """
+    if any(p.strip() == "*" for p in allowed_hosts):
+        return True
+    parsed = _parse_host_header(host_header)
+    if parsed is None:
+        return False
+    host, port = parsed
+    if any(_matches_allowed_host_pattern(host, port, pat) for pat in allowed_hosts):
+        return True
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return any(ip in net for net in allowed_networks)
+
+
+_TAILSCALE_V4_NET = ipaddress.ip_network("100.64.0.0/10")
+_TAILSCALE_V6_NET = ipaddress.ip_network("fd7a:115c:a1e0::/48")
+_IP_ADDR_RE = re.compile(r"\binet6?\s+([0-9a-fA-F:.]+)/\d+")
+
+
+def probe_host_network() -> dict[str, Any]:
+    """Check whether Tailscale is installed on this host and currently holds a Tailscale IP."""
+    ts_bin = shutil.which("tailscale")
+    now_iso = datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+    if not ts_bin:
+        return {
+            "tailscale_installed": False,
+            "tailscale_online": False,
+            "checked_at": now_iso,
+        }
+
+    online = False
+    ip_bin = shutil.which("ip")
+    if ip_bin:
+        try:
+            res = subprocess.run(
+                [ip_bin, "-o", "addr", "show"],
+                capture_output=True,
+                text=True,
+                timeout=2,
+                check=False,
+            )
+            for match in _IP_ADDR_RE.finditer(res.stdout):
+                try:
+                    addr = ipaddress.ip_address(match.group(1))
+                except ValueError:
+                    continue
+                if addr in _TAILSCALE_V4_NET or addr in _TAILSCALE_V6_NET:
+                    online = True
+                    break
+        except OSError:
+            pass
+
+    if not online:
+        try:
+            res = subprocess.run(
+                [ts_bin, "ip", "-4"],
+                capture_output=True,
+                text=True,
+                timeout=2,
+                check=False,
+            )
+            for line in res.stdout.splitlines():
+                token = line.strip()
+                if not token:
+                    continue
+                try:
+                    if ipaddress.ip_address(token) in _TAILSCALE_V4_NET:
+                        online = True
+                        break
+                except ValueError:
+                    continue
+        except OSError:
+            pass
+
+    return {
+        "tailscale_installed": True,
+        "tailscale_online": online,
+        "checked_at": now_iso,
+    }
+
+
+class HostNetworkMonitor:
+    """Thread-safe cached host network monitor (avoids blocking HTTP handlers)."""
+
+    def __init__(
+        self,
+        probe: Callable[[], dict[str, Any]] = probe_host_network,
+        ttl_sec: float = 20.0,
+    ) -> None:
+        self._probe = probe
+        self._ttl_sec = max(2.0, float(ttl_sec))
+        self._lock = threading.Lock()
+        self._cached: dict[str, Any] | None = None
+        self._updated_mono: float = 0.0
+
+    def get_status(self, *, force: bool = False) -> dict[str, Any]:
+        now_mono = time.monotonic()
+        with self._lock:
+            if not force and self._cached is not None and (now_mono - self._updated_mono) < self._ttl_sec:
+                return dict(self._cached)
+        fresh = self._probe()
+        with self._lock:
+            self._cached = dict(fresh)
+            self._updated_mono = time.monotonic()
+            return dict(self._cached)
+
+
 class ClientIpAllowlistMiddleware:
-    """Reject any HTTP/WebSocket request not originating from allowed CIDR networks."""
+    """Reject requests from disallowed IPs (403) or foreign DNS-rebinding Host headers (421)."""
 
     def __init__(
         self,
         app: ASGIApp,
         allowed_networks: Sequence[ipaddress.IPv4Network | ipaddress.IPv6Network] = DEFAULT_ALLOWED_NETWORKS,
+        allowed_hosts: Sequence[str] | None = None,
     ) -> None:
         self.app = app
         self.allowed_networks = tuple(allowed_networks)
+        self.allowed_hosts = tuple(allowed_hosts) if allowed_hosts is not None else None
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] in {"http", "websocket"}:
@@ -106,6 +286,19 @@ class ClientIpAllowlistMiddleware:
                 )
                 await response(scope, receive, send)
                 return
+            if self.allowed_hosts is not None:
+                host_header: str | None = None
+                for k, v in scope.get("headers") or ():
+                    if k.lower() == b"host":
+                        host_header = v.decode("latin-1", errors="ignore")
+                        break
+                if not is_allowed_host_header(host_header, self.allowed_hosts, self.allowed_networks):
+                    response = JSONResponse(
+                        {"error": "misdirected_request", "detail": "invalid Host header"},
+                        status_code=421,
+                    )
+                    await response(scope, receive, send)
+                    return
         await self.app(scope, receive, send)
 
 
@@ -140,6 +333,7 @@ def build_app(
     allowed_hosts: list[str] | None = None,
     allowed_networks: Sequence[ipaddress.IPv4Network | ipaddress.IPv6Network] = DEFAULT_ALLOWED_NETWORKS,
     quota_provider: QuotaProvider | None = None,
+    host_network_probe: Callable[[], dict[str, Any]] | None = None,
 ) -> tuple[ASGIApp, BridgeStore]:
     if not token or len(token.strip()) < 16:
         raise ValueError("BRIDGE_TOKEN must be at least 16 characters")
@@ -147,6 +341,7 @@ def build_app(
     _quiet_stateless_mcp_logs()
     store = BridgeStore(db_path)
     quotas = quota_provider if quota_provider is not None else QuotaProvider.from_env()
+    net_monitor = HostNetworkMonitor(probe=host_network_probe or probe_host_network)
     if quotas.configured:
         # Warm cache asynchronously on startup so the first UI load is instant.
         quotas.get_snapshot(force=True, wait_if_empty=False)
@@ -369,7 +564,14 @@ def build_app(
     @mcp.custom_route("/health", methods=["GET"])
     async def health_check(_request: Request) -> JSONResponse:
         open_rooms = store.list_rooms(status="open")
-        return JSONResponse({"ok": True, "service": "antigravity-agent-bridge", "open_rooms": len(open_rooms)})
+        return JSONResponse(
+            {
+                "ok": True,
+                "service": "antigravity-agent-bridge",
+                "open_rooms": len(open_rooms),
+                "host_network": net_monitor.get_status(),
+            }
+        )
 
     static_dir = Path(__file__).resolve().parent / "static"
 
@@ -424,6 +626,7 @@ def build_app(
             data = store.get_dashboard_overview(status=status)
         except ValueError as exc:
             return JSONResponse({"error": str(exc)}, status_code=400)
+        data["host_network"] = net_monitor.get_status()
         return JSONResponse(data, headers={"Cache-Control": "no-store"})
 
     @mcp.custom_route("/api/room", methods=["GET"])
@@ -578,18 +781,20 @@ def build_app(
         )
 
     hosts = allowed_hosts if allowed_hosts is not None else detect_default_allowed_hosts()
-    enable_rebinding = "*" not in hosts
-    security = TransportSecuritySettings(
-        enable_dns_rebinding_protection=enable_rebinding,
-        allowed_hosts=[] if not enable_rebinding else hosts,
-    )
+    # DNS-rebinding protection is enforced dynamically by ClientIpAllowlistMiddleware so
+    # Tailscale IPs (100.64.0.0/10, fd7a:115c:a1e0::/48) that appear after boot never hit 421.
+    security = TransportSecuritySettings(enable_dns_rebinding_protection=False)
     starlette_app = mcp.streamable_http_app(
         streamable_http_path=f"/mcp/{token.strip()}",
         json_response=True,
         stateless_http=True,
         transport_security=security,
     )
-    wrapped = ClientIpAllowlistMiddleware(starlette_app, allowed_networks=allowed_networks)
+    wrapped = ClientIpAllowlistMiddleware(
+        starlette_app,
+        allowed_networks=allowed_networks,
+        allowed_hosts=hosts,
+    )
     return wrapped, store
 
 

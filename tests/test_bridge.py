@@ -488,6 +488,71 @@ class TestHttpMcpEndpoint(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_dynamic_tailscale_host_allowlist_and_dns_rebinding_defense(self) -> None:
+        from antigravity_bridge.server import is_allowed_host_header
+
+        # Unit checks: dynamic Tailscale IPv4 & IPv6 allowed even without static host entry; attacker domains rejected
+        static_hosts = ["localhost:*", "127.0.0.1:*", "[::1]:*"]
+        self.assertTrue(is_allowed_host_header("100.64.0.10:28765", static_hosts))
+        self.assertTrue(is_allowed_host_header("[fd7a:115c:a1e0::42]:28765", static_hosts))
+        self.assertTrue(is_allowed_host_header("localhost:28765", static_hosts))
+        self.assertFalse(is_allowed_host_header("evil.example.com:28765", static_hosts))
+        self.assertFalse(is_allowed_host_header("8.8.8.8:28765", static_hosts))
+        self.assertFalse(is_allowed_host_header("bad host/path", static_hosts))
+
+        token = "testtoken_0123456789abcdef"
+        with tempfile.TemporaryDirectory() as tmpdir:
+            # Simulate boot-order race: server starts BEFORE Tailscale has an IP, so allowed_hosts has NO 100.x entry
+            app, store = build_app(
+                db_path=Path(tmpdir) / "bridge.db",
+                token=token,
+                allowed_hosts=["localhost:*", "127.0.0.1:*"],
+                host_network_probe=lambda: {
+                    "tailscale_installed": True,
+                    "tailscale_online": False,
+                    "checked_at": "2026-12-21T00:00:00.000+00:00",
+                },
+            )
+            try:
+                # 1. Tailscale peer connecting via 100.64.x.y Host succeeds dynamically (no 421!)
+                with TestClient(app, base_url="http://100.64.0.10:28765", client=("100.64.0.20", 50000)) as ts_client:
+                    r_health = ts_client.get("/health")
+                    self.assertEqual(r_health.status_code, 200, r_health.text)
+                    self.assertFalse(r_health.json()["host_network"]["tailscale_online"])
+                    self.assertTrue(r_health.json()["host_network"]["tailscale_installed"])
+
+                    r_ov = ts_client.get("/api/overview?status=all")
+                    self.assertEqual(r_ov.status_code, 200)
+                    self.assertFalse(r_ov.json()["host_network"]["tailscale_online"])
+
+                    r_mcp = ts_client.post(
+                        f"/mcp/{token}",
+                        headers={"Accept": "application/json, text/event-stream"},
+                        json={
+                            "jsonrpc": "2.0",
+                            "id": 1,
+                            "method": "initialize",
+                            "params": {
+                                "protocolVersion": "2025-03-26",
+                                "capabilities": {},
+                                "clientInfo": {"name": "ts-peer", "version": "1.0"},
+                            },
+                        },
+                    )
+                    self.assertEqual(r_mcp.status_code, 200, r_mcp.text)
+
+                    # 2. DNS-rebinding attacker domain is strictly blocked with 421
+                    r_evil_health = ts_client.get("/health", headers={"Host": "evil.example.com:28765"})
+                    self.assertEqual(r_evil_health.status_code, 421)
+                    r_evil_mcp = ts_client.post(
+                        f"/mcp/{token}",
+                        headers={"Host": "evil.example.com:28765", "Accept": "application/json"},
+                        json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+                    )
+                    self.assertEqual(r_evil_mcp.status_code, 421)
+            finally:
+                store.close()
+
     def test_dashboard_ui_and_api_endpoints(self) -> None:
         token = "testtoken_0123456789abcdef"
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -504,7 +569,7 @@ class TestHttpMcpEndpoint(unittest.TestCase):
                     r_html = client.get("/ui/")
                     self.assertEqual(r_html.status_code, 200)
                     self.assertNotIn(token, r_html.text)
-                    for marker in ("overviewView", "missionSections", "backToOverviewBtn", "quickRoomSelect", "stageView"):
+                    for marker in ("overviewView", "missionSections", "backToOverviewBtn", "quickRoomSelect", "stageView", "tailscaleAlertBanner"):
                         self.assertIn(marker, r_html.text)
                     self.assertEqual(client.get("/ui/app.css").status_code, 200)
                     self.assertEqual(client.get("/ui/app.js").status_code, 200)

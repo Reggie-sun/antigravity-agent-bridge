@@ -340,9 +340,11 @@ html[data-theme="dark"] #themeIconMoon {
   display: none;
 }
 
-.offline-banner {
+.offline-banner,
+.net-alert-banner {
   flex: 0 0 auto;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: center;
   gap: 12px;
@@ -351,6 +353,7 @@ html[data-theme="dark"] #themeIconMoon {
   border-bottom: 1px solid var(--danger-border);
   color: var(--danger-fg);
   font-size: 13px;
+  text-align: center;
 }
 
 .text-btn {

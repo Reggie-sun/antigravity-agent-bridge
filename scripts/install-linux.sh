@@ -48,6 +48,7 @@ cat > "$HOME/.config/systemd/user/antigravity-bridge.service" <<EOF
 [Unit]
 Description=Antigravity Cross-Machine Agent Bridge (MCP Streamable HTTP)
 After=network-online.target
+Wants=network-online.target
 
 [Service]
 Type=simple

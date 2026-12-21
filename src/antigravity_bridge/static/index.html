@@ -80,6 +80,11 @@
       <button type="button" class="text-btn" id="retryConnectBtn">立即重试</button>
     </div>
 
+    <div class="net-alert-banner" id="tailscaleAlertBanner" role="alert" hidden>
+      <span id="tailscaleAlertText">本机 Tailscale 离线（未检测到 100.x 虚拟网卡地址），远程对端当前无法回连 — 请检查本机代理或 tailscaled 状态。</span>
+      <button type="button" class="text-btn" id="recheckNetBtn">重新检测</button>
+    </div>
+
     <main class="main-canvas" id="mainCanvas">
       <!-- VIEW 1 (DEFAULT LANDING): GLOBAL MISSION OVERVIEW -->
       <section class="overview-view" id="overviewView" aria-label="全局并发会话总览">
