@@ -2,6 +2,7 @@
 
 (() => {
   const ACTIVE_WORK_WINDOW_SEC = 1200;
+  const EXPECTS_REPLY_KINDS = new Set(["ask", "handoff", "msg", "blocker"]);
 
   const state = {
     view: "overview", // "overview" | "stage"
@@ -609,7 +610,7 @@
     const otherSentLatest =
       lastGlobalMsg &&
       inferRole(lastGlobalMsg.sender) !== (osKey === "windows" ? "win" : "linux") &&
-      lastGlobalMsg.kind !== "done";
+      EXPECTS_REPLY_KINDS.has(lastGlobalMsg.kind || "");
 
     if (peerGlobalWatching) {
       return {
@@ -973,7 +974,10 @@
       };
     }
 
-    const otherSentLatest = lastRole && lastRole !== roleKey && room.last_kind !== "done";
+    const otherSentLatest =
+      lastRole &&
+      lastRole !== roleKey &&
+      EXPECTS_REPLY_KINDS.has(room.last_kind || "");
 
     if (peerGlobalWatching) {
       return {

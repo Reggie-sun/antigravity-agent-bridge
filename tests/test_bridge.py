@@ -364,6 +364,66 @@ class TestBridgeStoreConcurrency(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(reopened["status"], "open")
         self.assertEqual(reopened["latest_seq"], 3)
 
+    async def test_post_close_trailing_reply_and_stale_abandoned_rooms(self) -> None:
+        from datetime import datetime, timedelta, timezone
+
+        now = datetime.now(timezone.utc)
+        ts = lambda sec_ago: (now - timedelta(seconds=sec_ago)).isoformat(timespec="milliseconds")
+
+        # 1) Trailing cleanup/ack reply to a closed room must NOT zombie-reopen it (still saves message)
+        await self.store.close_room(room="cleanup-tail:main", sender="system", summary="双端验收通过")
+        await self.store.post_message(
+            room="cleanup-tail:main",
+            sender="win",
+            body="@linux-codex 清理完成，未动任何用户数据",
+            kind="reply",
+        )
+        r_tail = next(r for r in self.store.list_rooms(status="all") if r["room"] == "cleanup-tail:main")
+        self.assertEqual(r_tail["status"], "closed")
+        self.assertEqual(r_tail["latest_seq"], 2)
+
+        # A real new ask DOES reopen it
+        await self.store.post_message(room="cleanup-tail:main", sender="linux", body="请补测一个新边界", kind="ask")
+        r_tail_open = next(r for r in self.store.list_rooms(status="all") if r["room"] == "cleanup-tail:main")
+        self.assertEqual(r_tail_open["status"], "open")
+
+        # 2) Stale silent room (25m old, 0 room waiters) must NOT show fake green active/flowing
+        #    even if an unrelated global --any-room watcher is online
+        await self.store.post_message(room="codex-silent:main", sender="linux-codex", body="请做隔离验收", kind="ask")
+        await self.store.post_message(room="codex-silent:main", sender="win", body="隔离验收已完成，详见报告。", kind="result")
+        with self.store._lock:
+            self.store._conn.execute("UPDATE peers SET state='active', last_seen=? WHERE room='codex-silent:main'", (ts(1500),))
+            self.store._conn.execute("UPDATE messages SET created_at=? WHERE room='codex-silent:main' AND seq=2", (ts(1500),))
+            self.store._conn.commit()
+        self.store._touch_peer_sync(room="__any__", peer="linux", state="waiting", create_room=False)
+
+        ov_mid = self.store.get_dashboard_overview(status="open")
+        r_mid = next(r for r in ov_mid["rooms"] if r["room"] == "codex-silent:main")
+        self.assertEqual(r_mid["health"]["code"], "idle_completed")
+        self.assertEqual(r_mid["health"]["label"], "静默待归档")
+
+        # 3) Once >= 30m silent with 0 waiters after a completed result, silently auto-archives
+        with self.store._lock:
+            self.store._conn.execute("UPDATE peers SET state='active', last_seen=? WHERE room='codex-silent:main'", (ts(2100),))
+            self.store._conn.execute("UPDATE messages SET created_at=? WHERE room='codex-silent:main' AND seq=2", (ts(2100),))
+            self.store._conn.commit()
+        archived = self.store.auto_archive_standby_rooms()
+        self.assertIn("codex-silent:main", archived)
+        r_after = next(r for r in self.store.list_rooms(status="all") if r["room"] == "codex-silent:main")
+        self.assertEqual(r_after["status"], "closed")
+
+        # 4) Completely abandoned non-blocker room (3h silent, 0 waiters) auto-archives; blocker does NOT
+        await self.store.post_message(room="abandoned-ask:main", sender="linux-codex", body="看下这个问题", kind="ask")
+        await self.store.post_message(room="open-blocker:main", sender="win", body="环境报错阻塞", kind="blocker")
+        with self.store._lock:
+            for rn in ("abandoned-ask:main", "open-blocker:main"):
+                self.store._conn.execute("UPDATE peers SET state='active', last_seen=? WHERE room=?", (ts(10800), rn))
+                self.store._conn.execute("UPDATE messages SET created_at=? WHERE room=?", (ts(10800), rn))
+            self.store._conn.commit()
+        archived2 = self.store.auto_archive_standby_rooms()
+        self.assertIn("abandoned-ask:main", archived2)
+        self.assertNotIn("open-blocker:main", archived2)
+
 
 class TestHttpMcpEndpoint(unittest.TestCase):
     def test_streamable_http_mcp_and_health(self) -> None:

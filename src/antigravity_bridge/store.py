@@ -17,9 +17,11 @@ VALID_KINDS = {"msg", "ask", "reply", "result", "handoff", "blocker", "done"}
 PEER_IDLE_WARN_SEC = 180
 ACTIVE_WORK_WINDOW_SEC = 1200
 AUTO_ARCHIVE_GRACE_SEC = 120
+COMPLETED_SILENT_ARCHIVE_SEC = 1800
+STALE_ROOM_ARCHIVE_SEC = 7200
 
 _CLOSING_ACK_RE = re.compile(
-    r"(实测全过|全部通过|验收通过|已闭环|已收口|随时通知|随时叫我|all\s+pass|all\s+green|lgtm|looks\s+good|ready\s+to\s+close)",
+    r"(实测全过|全部通过|验收通过|验收完成|全部完成|清理完成|已清理|已彻底删除|已完成清理|已闭环|已收口|随时通知|随时叫我|all\s+pass|all\s+green|lgtm|looks\s+good|ready\s+to\s+close|cleanup\s+(?:done|complete))",
     re.IGNORECASE,
 )
 _PENDING_ACTION_RE = re.compile(
@@ -557,14 +559,30 @@ class BridgeStore:
                 self._conn.execute("ROLLBACK")
                 raise
 
-    def auto_archive_standby_rooms(self, grace_sec: int = AUTO_ARCHIVE_GRACE_SEC) -> list[str]:
-        """Silently archive open rooms where both OS peers are idle-waiting after a completed handoff.
+    def auto_archive_standby_rooms(
+        self,
+        grace_sec: int = AUTO_ARCHIVE_GRACE_SEC,
+        completed_silent_sec: int = COMPLETED_SILENT_ARCHIVE_SEC,
+        stale_sec: int = STALE_ROOM_ARCHIVE_SEC,
+    ) -> list[str]:
+        """Silently archive open rooms that are finished or abandoned.
 
-        Does NOT insert a noisy message or wake sleeping zero-token watchers; any future message
-        to the same room automatically reopens it.
+        Triggers silently (without inserting a noisy message or waking sleeping watchers) when:
+        1. Both OS peers are actively waiting after a completed handoff for >= ``grace_sec`` (2m);
+        2. No peer is live-waiting, the room previously had a ``done`` close message, and only a
+           trailing non-request reply/result arrived >= ``grace_sec`` ago;
+        3. No peer is live-waiting after a completed handoff (``result`` or closing ``reply``)
+           for >= ``completed_silent_sec`` (30m);
+        4. No peer is live-waiting, the latest message is not a ``blocker``, and all peers and
+           messages have been completely silent for >= ``stale_sec`` (2h).
+
+        Any future new request (``ask``/``handoff``/``msg``/``blocker``) automatically reopens the room.
         """
         archived: list[str] = []
         now = _utc_now()
+        safe_grace = max(0, int(grace_sec))
+        safe_completed = max(0, int(completed_silent_sec))
+        safe_stale = max(0, int(stale_sec))
         with self._lock:
             open_rows = self._conn.execute(
                 "SELECT name, summary, updated_at FROM rooms WHERE status = 'open' AND name != '__any__'"
@@ -579,20 +597,49 @@ class BridgeStore:
                     (room_name,),
                 ).fetchall()
                 peers = _enrich_peers(peer_rows)
-                waiting_os = {p["os"] for p in peers if p["live_waiting"] and p["os"] != "unknown"}
-                if len(waiting_os) < 2:
-                    continue
+                waiting_peers = [p for p in peers if p["live_waiting"]]
+                waiting_os = {p["os"] for p in waiting_peers if p["os"] != "unknown"}
 
                 last_msg = self._conn.execute(
-                    "SELECT kind, body, created_at FROM messages WHERE room = ? ORDER BY seq DESC LIMIT 1",
+                    "SELECT seq, kind, body, created_at FROM messages WHERE room = ? ORDER BY seq DESC LIMIT 1",
                     (room_name,),
                 ).fetchone()
                 if last_msg is None:
                     continue
-                if not _is_completed_handoff(last_msg["kind"], last_msg["body"]):
-                    continue
                 age = _idle_seconds(last_msg["created_at"])
-                if age is None or age < max(0, int(grace_sec)):
+                if age is None:
+                    continue
+
+                completed = _is_completed_handoff(last_msg["kind"], last_msg["body"])
+                should_archive = False
+
+                if len(waiting_os) >= 2:
+                    should_archive = completed and age >= safe_grace
+                elif not waiting_peers:
+                    freshest_peer_idle = min(
+                        (p["idle_sec"] for p in peers if p["idle_sec"] is not None),
+                        default=age,
+                    )
+                    effective_idle = min(age, freshest_peer_idle)
+                    had_prior_done = (
+                        self._conn.execute(
+                            "SELECT 1 FROM messages WHERE room = ? AND kind = 'done' LIMIT 1",
+                            (room_name,),
+                        ).fetchone()
+                        is not None
+                    )
+                    if (
+                        had_prior_done
+                        and last_msg["kind"] in {"reply", "result", "done"}
+                        and effective_idle >= safe_grace
+                    ):
+                        should_archive = True
+                    elif completed and effective_idle >= safe_completed:
+                        should_archive = True
+                    elif last_msg["kind"] != "blocker" and effective_idle >= safe_stale:
+                        should_archive = True
+
+                if not should_archive:
                     continue
 
                 summary = (r["summary"] or "").strip() or _extract_headline(last_msg["body"], last_msg["kind"])
@@ -748,7 +795,11 @@ class BridgeStore:
                     elif clean_kind == "done":
                         new_status = "closed"
                     elif existing["status"] == "closed":
-                        new_status = "open"
+                        # Do not zombie-reopen a closed room on a trailing cleanup/ack reply.
+                        if clean_kind in {"reply", "result"} and _is_completed_handoff(clean_kind, body):
+                            new_status = "closed"
+                        else:
+                            new_status = "open"
                     else:
                         new_status = existing["status"]
                     new_repo = repo.strip() if repo and repo.strip() else existing["repo"]
@@ -1275,7 +1326,8 @@ class BridgeStore:
                 "last_age_sec": last_age,
             }
         non_sender_waiting = [p for p in waiting_peers if p != last_sender]
-        non_sender_global = [p for p in global_watchers if p != last_sender]
+        is_recent_activity = last_age is None or last_age < ACTIVE_WORK_WINDOW_SEC
+        non_sender_global = [p for p in global_watchers if p != last_sender] if is_recent_activity else []
         if (
             last_kind in {"ask", "handoff", "msg"}
             and last_sender
@@ -1340,6 +1392,17 @@ class BridgeStore:
                 "severity": "ok",
                 "label": "协同运行中",
                 "detail": f"全局守望：{', '.join(non_sender_global)}",
+                "last_age_sec": last_age,
+            }
+        if not is_recent_activity:
+            return {
+                "code": "idle_completed",
+                "severity": "info",
+                "label": "静默待归档",
+                "detail": (
+                    f"最近消息来自 {last_sender or '-'}（{self._format_duration_short(last_age)}前），"
+                    "双端已静默，无新消息将自动归档"
+                ),
                 "last_age_sec": last_age,
             }
         return {
