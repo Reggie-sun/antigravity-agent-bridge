@@ -28,6 +28,25 @@ _PENDING_ACTION_RE = re.compile(
     r"([?？]|请帮忙|请排查|请修复|请处理|请回复|请确认|请验收|请复验|请实测|请测试|请检查|请核对|please\s+(?:check|verify|fix|run|confirm|reply))",
     re.IGNORECASE,
 )
+_SELF_TAKEOVER_RE = re.compile(
+    r"(由我接手|我来接手|我已接手|自行接手|通过\s*SSH\s*自行|请勿再启动|请勿启动|不要再启动|无需再操作|不用再操作|无需回复|不用回复|仅同步|仅通知|仅告知|taking\s+over|takeover|no\s+action\s+needed|\bfyi\b)",
+    re.IGNORECASE,
+)
+
+
+def _is_self_takeover(body: str | None) -> bool:
+    return bool(_SELF_TAKEOVER_RE.search(body or ""))
+
+
+def _expects_peer_reply(kind: str | None, body: str | None) -> bool:
+    k = (kind or "").strip().lower()
+    if k in {"done", "reply", "result"}:
+        return False
+    if k == "blocker":
+        return True
+    if _is_self_takeover(body):
+        return False
+    return k in {"ask", "handoff", "msg"}
 
 
 def _is_completed_handoff(kind: str | None, body: str | None) -> bool:
@@ -725,6 +744,8 @@ class BridgeStore:
                         "latest_seq": last["seq"] if last else 0,
                         "last_sender": last["sender"] if last else None,
                         "last_kind": last["kind"] if last else None,
+                        "last_expects_reply": _expects_peer_reply(last["kind"], last["body"]) if last else False,
+                        "last_takeover": _is_self_takeover(last["body"]) if last else False,
                         "last_preview": preview,
                         "updated_at": r["updated_at"],
                     }
@@ -1325,18 +1346,28 @@ class BridgeStore:
                 "detail": f"两端同时处于等待中（{', '.join(waiting_peers)}）",
                 "last_age_sec": last_age,
             }
-        non_sender_waiting = [p for p in waiting_peers if p != last_sender]
+        sender_os = _infer_os(last_sender) if last_sender else "unknown"
+
+        def _is_remote_peer(peer_name: str) -> bool:
+            if peer_name == last_sender:
+                return False
+            if sender_os == "unknown":
+                return True
+            peer_os = _infer_os(peer_name)
+            return peer_os == "unknown" or peer_os != sender_os
+
+        non_sender_waiting = [p for p in waiting_peers if _is_remote_peer(p)]
         is_recent_activity = last_age is None or last_age < ACTIVE_WORK_WINDOW_SEC
-        non_sender_global = [p for p in global_watchers if p != last_sender] if is_recent_activity else []
+        non_sender_global = [p for p in global_watchers if _is_remote_peer(p)] if is_recent_activity else []
+        expects_reply = _expects_peer_reply(last_kind, last_body)
         if (
-            last_kind in {"ask", "handoff", "msg"}
+            expects_reply
             and last_sender
             and not non_sender_waiting
             and not non_sender_global
             and last_age is not None
             and last_age >= PEER_IDLE_WARN_SEC
         ):
-            sender_os = _infer_os(last_sender)
             other_peers = [
                 p
                 for p in peers
@@ -1403,6 +1434,14 @@ class BridgeStore:
                     f"最近消息来自 {last_sender or '-'}（{self._format_duration_short(last_age)}前），"
                     "双端已静默，无新消息将自动归档"
                 ),
+                "last_age_sec": last_age,
+            }
+        if _is_self_takeover(last_body):
+            return {
+                "code": "self_takeover",
+                "severity": "ok",
+                "label": "本端接管中",
+                "detail": f"{last_sender or '-'} 已接手执行（{self._format_duration_short(last_age)}前），无需对端响应",
                 "last_age_sec": last_age,
             }
         return {
@@ -1561,6 +1600,8 @@ class BridgeStore:
             "created_at": room_row["created_at"] if room_row else None,
             "updated_at": room_row["updated_at"] if room_row else None,
             "global_watchers": global_watchers,
+            "last_expects_reply": _expects_peer_reply(last_msg["kind"], last_msg["body"]) if last_msg else False,
+            "last_takeover": _is_self_takeover(last_msg["body"]) if last_msg else False,
             "avg_turn_sec": self._compute_avg_turn_sec(enriched_messages),
             "health": health,
             "version": self._event_version,

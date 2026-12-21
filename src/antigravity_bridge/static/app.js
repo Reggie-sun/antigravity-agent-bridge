@@ -607,10 +607,15 @@
       };
     }
 
-    const otherSentLatest =
+    const expectsReply =
+      typeof detail.last_expects_reply === "boolean"
+        ? detail.last_expects_reply
+        : EXPECTS_REPLY_KINDS.has(lastGlobalMsg?.kind || "");
+    const otherSentLatest = Boolean(
       lastGlobalMsg &&
-      inferRole(lastGlobalMsg.sender) !== (osKey === "windows" ? "win" : "linux") &&
-      EXPECTS_REPLY_KINDS.has(lastGlobalMsg.kind || "");
+        inferRole(lastGlobalMsg.sender) !== (osKey === "windows" ? "win" : "linux") &&
+        expectsReply
+    );
 
     if (peerGlobalWatching) {
       return {
@@ -665,12 +670,18 @@
     }
 
     if (lastOwnMsg || peer) {
+      const otherTookOver =
+        Boolean(detail.last_takeover) &&
+        lastGlobalMsg &&
+        inferRole(lastGlobalMsg.sender) !== (osKey === "windows" ? "win" : "linux");
       return {
         charState: "offline",
         label: peer ? `休眠 · ${formatRelativeSec(peer.idle_sec)}` : "休眠",
-        bubble: lastOwnMsg?.summary?.headline || "已完成上一轮交接",
+        bubble: otherTookOver
+          ? "对端已自行接管执行，当前无需响应"
+          : lastOwnMsg?.summary?.headline || "已完成上一轮交接",
         badges: lastOwnMsg?.summary?.badges || [],
-        sub: peer ? peer.peer : "-",
+        sub: otherTookOver ? `${peer ? peer.peer + " · " : ""}对端接管中` : peer ? peer.peer : "-",
       };
     }
 
@@ -974,10 +985,11 @@
       };
     }
 
-    const otherSentLatest =
-      lastRole &&
-      lastRole !== roleKey &&
-      EXPECTS_REPLY_KINDS.has(room.last_kind || "");
+    const expectsReply =
+      typeof room.last_expects_reply === "boolean"
+        ? room.last_expects_reply
+        : EXPECTS_REPLY_KINDS.has(room.last_kind || "");
+    const otherSentLatest = Boolean(lastRole && lastRole !== roleKey && expectsReply);
 
     if (peerGlobalWatching) {
       return {

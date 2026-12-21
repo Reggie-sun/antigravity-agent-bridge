@@ -424,6 +424,45 @@ class TestBridgeStoreConcurrency(unittest.IsolatedAsyncioTestCase):
         self.assertIn("abandoned-ask:main", archived2)
         self.assertNotIn("open-blocker:main", archived2)
 
+    async def test_self_takeover_and_same_os_global_watcher_filtering(self) -> None:
+        from datetime import datetime, timedelta, timezone
+
+        now = datetime.now(timezone.utc)
+        ts = lambda sec_ago: (now - timedelta(seconds=sec_ago)).isoformat(timespec="milliseconds")
+
+        # Register a Linux global watcher (--any-room) while another Linux peer posts a message
+        self.store._touch_peer_sync(room="__any__", peer="linux", state="waiting", create_room=False)
+
+        # Case 1: Linux peer asks Windows, Windows has been idle 40m -> Linux global watcher must NOT suppress peer_idle
+        await self.store.post_message(room="same-os-gw:main", sender="win", body="旧任务完成", kind="reply")
+        await self.store.post_message(room="same-os-gw:main", sender="linux-codex", body="请帮我跑 Windows 验证", kind="ask")
+        with self.store._lock:
+            self.store._conn.execute("UPDATE peers SET state='active', last_seen=? WHERE room='same-os-gw:main' AND peer='win'", (ts(2400),))
+            self.store._conn.execute("UPDATE messages SET created_at=? WHERE room='same-os-gw:main' AND seq=2", (ts(300),))
+            self.store._conn.commit()
+        ov1 = self.store.get_dashboard_overview(status="open")
+        r1 = next(r for r in ov1["rooms"] if r["room"] == "same-os-gw:main")
+        self.assertTrue(r1["last_expects_reply"])
+        self.assertEqual(r1["health"]["code"], "peer_idle")
+
+        # Case 2: Linux peer posts SSH takeover notice -> expects_reply is False, health is self_takeover (no false peer_idle!)
+        await self.store.post_message(
+            room="same-os-gw:main",
+            sender="linux-codex",
+            body="@win 由我接手 SSH 实机复测，请勿再启动或发送，避免重复。",
+            kind="msg",
+        )
+        ov2 = self.store.get_dashboard_overview(status="open")
+        r2 = next(r for r in ov2["rooms"] if r["room"] == "same-os-gw:main")
+        self.assertFalse(r2["last_expects_reply"])
+        self.assertTrue(r2["last_takeover"])
+        self.assertEqual(r2["health"]["code"], "self_takeover")
+        self.assertEqual(r2["health"]["label"], "本端接管中")
+
+        detail2 = self.store.get_room_detail(room="same-os-gw:main")
+        self.assertFalse(detail2["last_expects_reply"])
+        self.assertTrue(detail2["last_takeover"])
+
 
 class TestHttpMcpEndpoint(unittest.TestCase):
     def test_streamable_http_mcp_and_health(self) -> None:
