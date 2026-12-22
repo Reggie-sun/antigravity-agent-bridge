@@ -463,6 +463,116 @@ class TestBridgeStoreConcurrency(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(detail2["last_expects_reply"])
         self.assertTrue(detail2["last_takeover"])
 
+    async def test_fifo_resource_locks_queue_expiry_and_blocking_wait(self) -> None:
+        from datetime import datetime, timedelta, timezone
+
+        # 1) Acquire + renew + FIFO queue ordering
+        r_a = await self.store.acquire_lock(
+            resource="win-desktop",
+            holder="linux-codex-a",
+            room="demo:release",
+            task="MSI install click test",
+            ttl_sec=300,
+        )
+        self.assertEqual(r_a["status"], "acquired")
+        self.assertFalse(r_a["renewed"])
+        self.assertEqual(r_a["holder"], "linux-codex-a")
+
+        r_renew = await self.store.renew_lock(resource="win-desktop", holder="linux-codex-a", ttl_sec=600)
+        self.assertTrue(r_renew["ok"])
+        self.assertEqual(r_renew["status"], "renewed")
+
+        r_b = await self.store.acquire_lock(
+            resource="win-desktop",
+            holder="linux-codex-b",
+            room="demo:workbuddy",
+            task="WorkBuddy GUI check",
+            ttl_sec=300,
+            wait_sec=0,
+        )
+        self.assertEqual(r_b["status"], "queued")
+        self.assertEqual(r_b["position"], 1)
+        self.assertEqual(r_b["current_holder"], "linux-codex-a")
+
+        r_c = await self.store.acquire_lock(
+            resource="win-desktop",
+            holder="linux-codex-c",
+            room="demo:other",
+            task="Third in queue",
+            ttl_sec=300,
+            wait_sec=0,
+        )
+        self.assertEqual(r_c["status"], "queued")
+        self.assertEqual(r_c["position"], 2)
+
+        # Dequeue C cleanly without affecting A or B
+        r_deq = await self.store.release_lock(resource="win-desktop", holder="linux-codex-c")
+        self.assertEqual(r_deq["status"], "dequeued")
+        self.assertEqual(len(r_deq["queue"]), 1)
+
+        # 2) Blocking acquire_lock wakes up immediately when A releases
+        async def release_soon() -> None:
+            await asyncio.sleep(0.1)
+            await self.store.release_lock(resource="win-desktop", holder="linux-codex-a", summary="done")
+
+        releaser = asyncio.create_task(release_soon())
+        r_b_wait = await self.store.acquire_lock(
+            resource="win-desktop",
+            holder="linux-codex-b",
+            room="demo:workbuddy",
+            task="WorkBuddy GUI check",
+            ttl_sec=300,
+            wait_sec=5,
+        )
+        await releaser
+        self.assertEqual(r_b_wait["status"], "acquired")
+        self.assertEqual(r_b_wait["holder"], "linux-codex-b")
+
+        # 3) Expired lease automatically promotes next queued waiter
+        await self.store.acquire_lock(resource="win-desktop", holder="linux-codex-d", room="demo:d", task="D")
+        past_iso = (datetime.now(timezone.utc) - timedelta(seconds=10)).isoformat(timespec="milliseconds")
+        with self.store._lock:
+            self.store._conn.execute("UPDATE resource_locks SET expires_at = ? WHERE resource = 'win-desktop'", (past_iso,))
+            self.store._conn.commit()
+        locks_after_gc = self.store.list_locks(resource="win-desktop")
+        self.assertEqual(len(locks_after_gc), 1)
+        self.assertEqual(locks_after_gc[0]["holder"], "linux-codex-d")
+        self.assertEqual(locks_after_gc[0]["queue_length"], 0)
+
+        # 4) Force release clears everything
+        r_force = await self.store.release_lock(resource="win-desktop", force=True, clear_queue=True)
+        self.assertEqual(r_force["status"], "force_released")
+        self.assertEqual(self.store.list_locks(resource="win-desktop"), [])
+
+    async def test_idempotent_close_tail_read_and_mention_filtering(self) -> None:
+        # 1) Idempotent close_room must not append duplicate 'done' messages
+        c1 = await self.store.close_room(room="idem-close:main", sender="linux", summary="done v1")
+        self.assertFalse(c1["already_closed"])
+        self.assertEqual(c1["seq"], 1)
+        c2 = await self.store.close_room(room="idem-close:main", sender="win", summary="done v2")
+        self.assertTrue(c2["already_closed"])
+        self.assertEqual(c2["seq"], 1)
+        self.assertEqual(self.store.read_messages(room="idem-close:main")["latest_seq"], 1)
+
+        # 2) bridge_read(tail=3, max_body_chars=80) returns only latest 3 in seq ASC order with clean truncation
+        for idx in range(1, 12):
+            body = f"msg-{idx} " + ("x" * 200 if idx == 11 else "short")
+            await self.store.post_message(room="long-room:main", sender="linux", body=body, kind="msg")
+        tail_snap = self.store.read_messages(room="long-room:main", tail=3, max_body_chars=80)
+        self.assertEqual([m["seq"] for m in tail_snap["messages"]], [9, 10, 11])
+        self.assertTrue(tail_snap["messages"][-1]["body_truncated"])
+        self.assertIn("[truncated", tail_snap["messages"][-1]["body"])
+
+        # 3) Targeted @mention filtering with only_for_me=True
+        await self.store.post_message(room="multi-agent:main", sender="win", body="@linux-a only for A", kind="ask")
+        await self.store.post_message(room="multi-agent:main", sender="win", body="@linux-b now for B", kind="ask")
+        await self.store.post_message(room="multi-agent:main", sender="win", body="broadcast to all peers", kind="msg")
+
+        for_b = self.store.read_messages(room="multi-agent:main", for_peer="linux-b")
+        self.assertEqual([m["seq"] for m in for_b["messages"]], [2, 3])
+        for_a = self.store.read_messages(room="multi-agent:main", for_peer="linux-a")
+        self.assertEqual([m["seq"] for m in for_a["messages"]], [1, 3])
+
 
 class TestHttpMcpEndpoint(unittest.TestCase):
     def test_streamable_http_mcp_and_health(self) -> None:
@@ -649,6 +759,70 @@ class TestHttpMcpEndpoint(unittest.TestCase):
                         json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
                     )
                     self.assertEqual(r_evil_mcp.status_code, 421)
+            finally:
+                store.close()
+
+    def test_lock_mcp_tools_and_http_api_endpoints(self) -> None:
+        token = "testtoken_0123456789abcdef"
+        with tempfile.TemporaryDirectory() as tmpdir:
+            app, store = build_app(
+                db_path=Path(tmpdir) / "bridge.db",
+                token=token,
+                allowed_hosts=["testserver", "testserver:*", "127.0.0.1:*"],
+            )
+            try:
+                with TestClient(app, client=("127.0.0.1", 50000)) as client:
+                    # UI HTML includes lockStrip and stagePeerChips
+                    html = client.get("/ui/").text
+                    self.assertIn("lockStrip", html)
+                    self.assertIn("stagePeerChips", html)
+
+                    # Acquire lock via MCP tool
+                    r_acq = client.post(
+                        f"/mcp/{token}",
+                        headers={"Accept": "application/json, text/event-stream"},
+                        json={
+                            "jsonrpc": "2.0",
+                            "id": 10,
+                            "method": "tools/call",
+                            "params": {
+                                "name": "bridge_lock_acquire",
+                                "arguments": {
+                                    "resource": "win-desktop",
+                                    "holder": "linux-codex-1",
+                                    "room": "demo:rel",
+                                    "task": "GUI click QA",
+                                    "ttl_sec": 300,
+                                },
+                            },
+                        },
+                    )
+                    self.assertEqual(r_acq.status_code, 200, r_acq.text)
+                    acq_data = json.loads(r_acq.json()["result"]["content"][0]["text"])
+                    self.assertEqual(acq_data["status"], "acquired")
+
+                    # Overview and /api/locks both expose active lock
+                    r_locks = client.get("/api/locks")
+                    self.assertEqual(r_locks.status_code, 200)
+                    self.assertEqual(r_locks.json()["locks"][0]["holder"], "linux-codex-1")
+
+                    r_ov = client.get("/api/overview?status=all")
+                    self.assertEqual(r_ov.status_code, 200)
+                    self.assertEqual(len(r_ov.json()["locks"]), 1)
+
+                    # CSRF enforced on /api/lock/release
+                    self.assertEqual(
+                        client.post("/api/lock/release", json={"resource": "win-desktop", "force": True}).status_code,
+                        403,
+                    )
+                    r_rel = client.post(
+                        "/api/lock/release",
+                        headers={"X-Bridge-UI": "1"},
+                        json={"resource": "win-desktop", "force": True},
+                    )
+                    self.assertEqual(r_rel.status_code, 200)
+                    self.assertEqual(r_rel.json()["status"], "force_released")
+                    self.assertEqual(client.get("/api/locks").json()["locks"], [])
             finally:
                 store.close()
 

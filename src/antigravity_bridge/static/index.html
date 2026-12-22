@@ -134,6 +134,15 @@
           </div>
         </div>
 
+        <!-- Live Exclusive Resource Locks & Desktop FIFO Queue Strip (auto-hidden when idle) -->
+        <section class="lock-strip" id="lockStrip" aria-label="独占资源锁与桌面排队队列" hidden>
+          <div class="lock-strip-head">
+            <span class="lock-strip-title">独占资源锁 · 桌面排队</span>
+            <span class="lock-strip-hint">自动租约保护，异常占用可一键强制释放并唤醒下一位</span>
+          </div>
+          <div class="lock-cards" id="lockCards"></div>
+        </section>
+
         <!-- Compact Live Quota & Reset Strip (auto-shown when quota provider is configured) -->
         <section class="quota-strip" id="quotaStrip" aria-label="三平台实时额度与重置倒计时" hidden>
           <div class="quota-cards" id="quotaCards"></div>
@@ -258,6 +267,7 @@
             </div>
             <p class="stage-task-line" id="stageTaskLine"></p>
             <div class="stage-meta-chips" id="stageMetaChips"></div>
+            <div class="stage-peer-chips" id="stagePeerChips" hidden></div>
           </div>
 
           <!-- Centerpiece: Visual Agent Stage Canvas -->

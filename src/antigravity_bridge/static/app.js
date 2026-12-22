@@ -51,6 +51,8 @@
     fleetGlobalWatchers: document.getElementById("fleetGlobalWatchers"),
     fleetSearch: document.getElementById("fleetSearch"),
     toggleDispatchBtn: document.getElementById("toggleDispatchBtn"),
+    lockStrip: document.getElementById("lockStrip"),
+    lockCards: document.getElementById("lockCards"),
     quotaStrip: document.getElementById("quotaStrip"),
     quotaCards: document.getElementById("quotaCards"),
     dispatchPanel: document.getElementById("dispatchPanel"),
@@ -86,6 +88,7 @@
     stageHealthBadge: document.getElementById("stageHealthBadge"),
     stageTaskLine: document.getElementById("stageTaskLine"),
     stageMetaChips: document.getElementById("stageMetaChips"),
+    stagePeerChips: document.getElementById("stagePeerChips"),
     stationLinux: document.getElementById("stationLinux"),
     bubbleLinuxText: document.getElementById("bubbleLinuxText"),
     bubbleLinuxBadges: document.getElementById("bubbleLinuxBadges"),
@@ -730,6 +733,79 @@
     if (el.tailscaleAlertBanner) {
       el.tailscaleAlertBanner.hidden = !isHostTailscaleOffline();
     }
+    renderLockStrip(ov.locks || []);
+  }
+
+  function renderLockStrip(locks) {
+    if (!el.lockStrip || !el.lockCards) return;
+    const active = Array.isArray(locks) ? locks.filter((l) => l && (l.holder || l.queue_length > 0)) : [];
+    if (!active.length) {
+      el.lockStrip.hidden = true;
+      el.lockCards.innerHTML = "";
+      return;
+    }
+    el.lockStrip.hidden = false;
+    const frag = document.createDocumentFragment();
+    for (const lk of active) {
+      const card = document.createElement("div");
+      card.className = "lock-card";
+      const remLabel = lk.remaining_sec > 0 ? `剩余 ${formatDuration(lk.remaining_sec)}` : "即将到期";
+      const roomBtnHtml = lk.room
+        ? `<button type="button" class="lock-room-link" data-room="${escapeHtml(lk.room)}">${escapeHtml(lk.room)}</button>`
+        : "";
+      const taskHtml = lk.task ? `<span>${escapeHtml(lk.task)}</span>` : "";
+      const queueItems = Array.isArray(lk.queue) ? lk.queue : [];
+      const queueHtml = queueItems.length
+        ? `<div class="lock-queue">
+            <span>排队 (${queueItems.length})：</span>
+            ${queueItems
+              .map(
+                (q) =>
+                  `<span class="lock-queue-pill" title="${escapeHtml(q.task || q.room || "")}">#${q.position} ${escapeHtml(q.requester)}</span>`
+              )
+              .join("")}
+          </div>`
+        : "";
+
+      card.innerHTML = `
+        <div class="lock-card-head">
+          <div class="lock-card-left">
+            <span class="lock-res-badge">${escapeHtml(lk.resource)}</span>
+            <span class="lock-holder-pill" data-os="${escapeHtml(lk.holder_os || "unknown")}">${escapeHtml(lk.holder || "空")}</span>
+          </div>
+          <div class="lock-card-right">
+            <span class="lock-ttl">${escapeHtml(remLabel)}</span>
+            <button type="button" class="lock-release-btn" data-resource="${escapeHtml(lk.resource)}">强制释放</button>
+          </div>
+        </div>
+        ${roomBtnHtml || taskHtml ? `<div class="lock-meta">${roomBtnHtml}${taskHtml}</div>` : ""}
+        ${queueHtml}
+      `;
+
+      const roomBtn = card.querySelector(".lock-room-link");
+      if (roomBtn) {
+        roomBtn.addEventListener("click", () => enterRoomStage(lk.room, "push"));
+      }
+      const relBtn = card.querySelector(".lock-release-btn");
+      if (relBtn) {
+        relBtn.addEventListener("click", async () => {
+          relBtn.disabled = true;
+          try {
+            await apiJson("/api/lock/release", {
+              method: "POST",
+              headers: { "Content-Type": "application/json", "X-Bridge-UI": "1" },
+              body: JSON.stringify({ resource: lk.resource, force: true, summary: "released via UI" }),
+            });
+            await fetchAll();
+          } finally {
+            relBtn.disabled = false;
+          }
+        });
+      }
+      frag.appendChild(card);
+    }
+    el.lockCards.innerHTML = "";
+    el.lockCards.appendChild(frag);
   }
 
   function sortRoomsByPriority(rooms) {
@@ -809,6 +885,28 @@
       chips.push(`全局值班: ${d.global_watchers.join(",")}`);
     }
     el.stageMetaChips.textContent = chips.join("   ·   ");
+
+    if (el.stagePeerChips) {
+      const peerList = Array.isArray(d.peers) ? d.peers : [];
+      if (peerList.length >= 2) {
+        el.stagePeerChips.hidden = false;
+        el.stagePeerChips.innerHTML = peerList
+          .map((p) => {
+            const st = p.live_waiting
+              ? "守望"
+              : p.state === "done"
+                ? "完成"
+                : p.idle_sec !== null && p.idle_sec <= 300
+                  ? "活跃"
+                  : formatRelativeSec(p.idle_sec);
+            return `<span class="stage-peer-chip" data-os="${escapeHtml(p.os || "unknown")}" data-waiting="${Boolean(p.live_waiting)}">${escapeHtml(p.peer)} · ${escapeHtml(st)}</span>`;
+          })
+          .join("");
+      } else {
+        el.stagePeerChips.hidden = true;
+        el.stagePeerChips.innerHTML = "";
+      }
+    }
 
     // Render Linux & Windows Visual Workstations
     const linuxState = resolveAgentState("linux", d);
@@ -1175,6 +1273,9 @@
       })
       .join("");
 
+    const lPeers = (r.peers || []).filter((p) => p.os === "linux").map((p) => p.peer);
+    const wPeers = (r.peers || []).filter((p) => p.os === "windows").map((p) => p.peer);
+
     btn.innerHTML = `
       <div class="card-head">
         <div class="card-title-col">
@@ -1189,7 +1290,7 @@
       </div>
 
       <div class="card-diorama">
-        <div class="mini-agent" data-os="linux" data-joined="${lAgent.joined}" data-state="${escapeHtml(lAgent.charState)}">
+        <div class="mini-agent" data-os="linux" data-joined="${lAgent.joined}" data-state="${escapeHtml(lAgent.charState)}" title="${escapeHtml(lPeers.join(", "))}">
           <div class="card-mini-avatar">${renderMiniAgentSvg("linux", lAgent.charState)}</div>
           <span class="mini-peer-name">${escapeHtml(lAgent.peerLabel)}</span>
           <span class="mini-agent-state">${escapeHtml(lAgent.stateText)}</span>
@@ -1200,7 +1301,7 @@
           <span class="mini-bridge-meta">${escapeHtml(avgLabel)}</span>
         </div>
 
-        <div class="mini-agent" data-os="win" data-joined="${wAgent.joined}" data-state="${escapeHtml(wAgent.charState)}">
+        <div class="mini-agent" data-os="win" data-joined="${wAgent.joined}" data-state="${escapeHtml(wAgent.charState)}" title="${escapeHtml(wPeers.join(", "))}">
           <div class="card-mini-avatar">${renderMiniAgentSvg("win", wAgent.charState)}</div>
           <span class="mini-peer-name">${escapeHtml(wAgent.peerLabel)}</span>
           <span class="mini-agent-state">${escapeHtml(wAgent.stateText)}</span>

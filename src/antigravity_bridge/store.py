@@ -8,7 +8,7 @@ import re
 import sqlite3
 import threading
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +19,13 @@ ACTIVE_WORK_WINDOW_SEC = 1200
 AUTO_ARCHIVE_GRACE_SEC = 120
 COMPLETED_SILENT_ARCHIVE_SEC = 1800
 STALE_ROOM_ARCHIVE_SEC = 7200
+LOCK_DEFAULT_TTL_SEC = 600
+LOCK_MIN_TTL_SEC = 30
+LOCK_MAX_TTL_SEC = 3600
+LOCK_QUEUE_STALE_SEC = 1800
+LOCK_PROMOTED_MAX_TTL_SEC = 300
+_RESOURCE_RE = re.compile(r"^[a-z0-9][a-z0-9._:-]{0,63}$")
+_MENTION_RE = re.compile(r"(?:^|[\s(`\"'\[，。；：])@([A-Za-z0-9][A-Za-z0-9._-]{0,63})")
 
 _CLOSING_ACK_RE = re.compile(
     r"(实测全过|全部通过|验收通过|验收完成|全部完成|清理完成|已清理|已彻底删除|已完成清理|已闭环|已收口|随时通知|随时叫我|all\s+pass|all\s+green|lgtm|looks\s+good|ready\s+to\s+close|cleanup\s+(?:done|complete))",
@@ -65,6 +72,64 @@ def _is_completed_handoff(kind: str | None, body: str | None) -> bool:
 
 def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+
+
+def _utc_after(seconds: float) -> str:
+    return (datetime.now(timezone.utc) + timedelta(seconds=float(seconds))).isoformat(timespec="milliseconds")
+
+
+def _remaining_seconds(iso_ts: str | None) -> int:
+    if not iso_ts:
+        return 0
+    try:
+        dt = datetime.fromisoformat(iso_ts)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        delta = (dt - datetime.now(timezone.utc)).total_seconds()
+        return max(0, int(round(delta)))
+    except ValueError:
+        return 0
+
+
+def _clean_resource(resource: str) -> str:
+    cleaned = (resource or "").strip().lower()
+    if not cleaned or not _RESOURCE_RE.match(cleaned):
+        raise ValueError("resource must match ^[a-z0-9][a-z0-9._:-]{0,63}$ (e.g. 'win-desktop', 'linux-desktop')")
+    return cleaned
+
+
+def _extract_mentions(body: str | None, extra_to: list[str] | str | None = None) -> list[str]:
+    seen: list[str] = []
+    if extra_to:
+        raw_items = [extra_to] if isinstance(extra_to, str) else list(extra_to)
+        for item in raw_items:
+            tok = str(item or "").strip().lstrip("@")
+            if tok and tok not in seen:
+                seen.append(tok)
+    for m in _MENTION_RE.finditer(body or ""):
+        tok = m.group(1).strip()
+        if tok and tok not in seen:
+            seen.append(tok)
+    return seen
+
+
+def _message_targets_peer(msg: dict[str, Any], peer: str) -> bool:
+    if msg.get("kind") in {"done", "blocker"}:
+        return True
+    meta = msg.get("meta") if isinstance(msg.get("meta"), dict) else {}
+    mentions = meta.get("mentions") if isinstance(meta.get("mentions"), list) else None
+    if mentions is None:
+        mentions = _extract_mentions(msg.get("body"))
+    if not mentions:
+        return True  # Broadcast message with no explicit @mentions
+    peer_low = peer.strip().lower()
+    peer_os = _infer_os(peer_low)
+    os_aliases = {"windows": {"win", "windows"}, "linux": {"linux"}, "macos": {"mac", "macos"}}.get(peer_os, set())
+    for m in mentions:
+        ml = str(m).strip().lower()
+        if ml == "all" or ml == peer_low or ml in os_aliases:
+            return True
+    return False
 
 
 def _idle_seconds(iso_ts: str | None) -> int | None:
@@ -306,6 +371,7 @@ class BridgeStore:
         self._lock = threading.Lock()
         self._cond_lock = threading.Lock()
         self._room_conditions: dict[str, asyncio.Condition] = {}
+        self._lock_conditions: dict[str, asyncio.Condition] = {}
         self._global_condition: asyncio.Condition | None = None
         self._event_version = 1
         self._conn = sqlite3.connect(
@@ -381,6 +447,37 @@ class BridgeStore:
             self._conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_messages_room_seq ON messages(room, seq)"
             )
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS resource_locks (
+                    resource TEXT PRIMARY KEY,
+                    holder TEXT NOT NULL,
+                    room TEXT NOT NULL DEFAULT '',
+                    task TEXT NOT NULL DEFAULT '',
+                    acquired_at TEXT NOT NULL,
+                    expires_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                )
+                """
+            )
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS resource_lock_queue (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    resource TEXT NOT NULL,
+                    requester TEXT NOT NULL,
+                    room TEXT NOT NULL DEFAULT '',
+                    task TEXT NOT NULL DEFAULT '',
+                    ttl_sec INTEGER NOT NULL DEFAULT 600,
+                    enqueued_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    UNIQUE(resource, requester)
+                )
+                """
+            )
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_lock_queue_res_id ON resource_lock_queue(resource, id)"
+            )
             # Clean up any legacy internal __any__ sentinel row from rooms table.
             self._conn.execute("DELETE FROM rooms WHERE name = '__any__'")
 
@@ -394,6 +491,14 @@ class BridgeStore:
             if cond is None:
                 cond = asyncio.Condition()
                 self._room_conditions[room] = cond
+            return cond
+
+    def _get_lock_condition(self, resource: str) -> asyncio.Condition:
+        with self._cond_lock:
+            cond = self._lock_conditions.get(resource)
+            if cond is None:
+                cond = asyncio.Condition()
+                self._lock_conditions[resource] = cond
             return cond
 
     def _get_global_condition(self) -> asyncio.Condition:
@@ -424,8 +529,22 @@ class BridgeStore:
         async with gcond:
             gcond.notify_all()
 
+    async def _notify_lock(self, resource: str) -> None:
+        self._bump_event_version()
+        lcond = self._get_lock_condition(resource)
+        async with lcond:
+            lcond.notify_all()
+        gcond = self._get_global_condition()
+        async with gcond:
+            gcond.notify_all()
+
     async def wait_for_change(self, after_version: int, timeout_sec: float = 15.0) -> int:
         self.auto_archive_standby_rooms()
+        changed_locks = self._gc_expired_locks_sync()
+        for res in changed_locks:
+            lcond = self._get_lock_condition(res)
+            async with lcond:
+                lcond.notify_all()
         if self._event_version > after_version:
             return self._event_version
         gcond = self._get_global_condition()
@@ -436,6 +555,11 @@ class BridgeStore:
                 await asyncio.wait_for(gcond.wait(), timeout=max(0.5, float(timeout_sec)))
         except asyncio.TimeoutError:
             self.auto_archive_standby_rooms()
+            changed_after = self._gc_expired_locks_sync()
+            for res in changed_after:
+                lcond = self._get_lock_condition(res)
+                async with lcond:
+                    lcond.notify_all()
         return self._event_version
 
     @staticmethod
@@ -689,50 +813,70 @@ class BridgeStore:
         with self._lock:
             if status_filter == "all":
                 rows = self._conn.execute(
-                    "SELECT * FROM rooms ORDER BY updated_at DESC"
+                    "SELECT * FROM rooms WHERE name != '__any__' ORDER BY updated_at DESC"
                 ).fetchall()
             else:
                 rows = self._conn.execute(
-                    "SELECT * FROM rooms WHERE status = ? ORDER BY updated_at DESC",
+                    "SELECT * FROM rooms WHERE status = ? AND name != '__any__' ORDER BY updated_at DESC",
                     (status_filter,),
                 ).fetchall()
-            result: list[dict[str, Any]] = []
-            for r in rows:
-                if r["name"] == "__any__":
-                    continue
-                if repo_filter and repo_filter not in r["repo"].lower() and repo_filter not in r["name"].lower():
-                    continue
-                if branch_filter and branch_filter not in r["branch"].lower() and branch_filter not in r["name"].lower():
-                    continue
-                last = self._conn.execute(
-                    """
-                    SELECT seq, sender, kind, body, created_at
+
+            matched_rows = [
+                r
+                for r in rows
+                if (not repo_filter or repo_filter in r["repo"].lower() or repo_filter in r["name"].lower())
+                and (not branch_filter or branch_filter in r["branch"].lower() or branch_filter in r["name"].lower())
+            ]
+            if not matched_rows:
+                return []
+
+            room_names = [r["name"] for r in matched_rows]
+            placeholders = ",".join("?" for _ in room_names)
+
+            count_rows = self._conn.execute(
+                f"SELECT room, COUNT(*) AS cnt FROM messages WHERE room IN ({placeholders}) GROUP BY room",
+                room_names,
+            ).fetchall()
+            counts_by_room = {row["room"]: int(row["cnt"]) for row in count_rows}
+
+            latest_rows = self._conn.execute(
+                f"""
+                SELECT room, seq, sender, kind, body, created_at
+                FROM (
+                    SELECT room, seq, sender, kind, body, created_at,
+                           ROW_NUMBER() OVER (PARTITION BY room ORDER BY seq DESC) AS rn
                     FROM messages
-                    WHERE room = ?
-                    ORDER BY seq DESC
-                    LIMIT 1
-                    """,
-                    (r["name"],),
-                ).fetchone()
-                count_row = self._conn.execute(
-                    "SELECT COUNT(*) AS cnt FROM messages WHERE room = ?",
-                    (r["name"],),
-                ).fetchone()
-                peer_rows = self._conn.execute(
-                    """
-                    SELECT peer, os, repo, branch, cwd, task, state, last_seen
-                    FROM peers
-                    WHERE room = ?
-                    ORDER BY last_seen DESC
-                    """,
-                    (r["name"],),
-                ).fetchall()
-                peers = _enrich_peers(peer_rows)
+                    WHERE room IN ({placeholders})
+                )
+                WHERE rn = 1
+                """,
+                room_names,
+            ).fetchall()
+            latest_by_room = {row["room"]: row for row in latest_rows}
+
+            peer_all_rows = self._conn.execute(
+                f"""
+                SELECT room, peer, os, repo, branch, cwd, task, state, last_seen
+                FROM peers
+                WHERE room IN ({placeholders})
+                ORDER BY last_seen DESC
+                """,
+                room_names,
+            ).fetchall()
+            peers_by_room: dict[str, list[sqlite3.Row]] = {}
+            for prow in peer_all_rows:
+                peers_by_room.setdefault(prow["room"], []).append(prow)
+
+            result: list[dict[str, Any]] = []
+            for r in matched_rows:
+                rn = r["name"]
+                last = latest_by_room.get(rn)
+                peers = _enrich_peers(peers_by_room.get(rn, []))
                 waiting_peers = [p["peer"] for p in peers if p["live_waiting"]]
                 preview = last["body"][:160] if last is not None else ""
                 result.append(
                     {
-                        "room": r["name"],
+                        "room": rn,
                         "status": r["status"],
                         "repo": r["repo"],
                         "branch": r["branch"],
@@ -740,7 +884,7 @@ class BridgeStore:
                         "summary": r["summary"],
                         "peers": peers,
                         "waiting_peers": waiting_peers,
-                        "message_count": count_row["cnt"] if count_row else 0,
+                        "message_count": counts_by_room.get(rn, 0),
                         "latest_seq": last["seq"] if last else 0,
                         "last_sender": last["sender"] if last else None,
                         "last_kind": last["kind"] if last else None,
@@ -767,6 +911,7 @@ class BridgeStore:
         room_status: str | None = None,
         room_summary: str | None = None,
         peer_state: str = "active",
+        to: list[str] | str | None = None,
     ) -> dict[str, Any]:
         clean_room = _clean_room(room)
         clean_sender = _clean_sender(sender)
@@ -775,7 +920,11 @@ class BridgeStore:
             raise ValueError(f"kind must be one of {sorted(VALID_KINDS)}")
         if not body or not body.strip():
             raise ValueError("body must be non-empty")
-        meta_str = json.dumps(meta or {}, ensure_ascii=False)
+        merged_meta: dict[str, Any] = dict(meta or {})
+        mentions = _extract_mentions(body, extra_to=to)
+        if mentions and "mentions" not in merged_meta:
+            merged_meta["mentions"] = mentions
+        meta_str = json.dumps(merged_meta, ensure_ascii=False)
         now = _utc_now()
         effective_task = (task or description or "").strip()
 
@@ -929,6 +1078,7 @@ class BridgeStore:
         branch: str | None = None,
         task: str | None = None,
         cwd: str | None = None,
+        to: list[str] | str | None = None,
     ) -> dict[str, Any]:
         res = self._post_sync(
             room=room,
@@ -941,6 +1091,7 @@ class BridgeStore:
             branch=branch,
             task=task,
             cwd=cwd,
+            to=to,
         )
         await self._notify_room(res["room"])
         return res
@@ -951,11 +1102,19 @@ class BridgeStore:
         after_seq: int = 0,
         limit: int = 50,
         exclude_sender: str | None = None,
+        tail: int | None = None,
+        max_body_chars: int | None = None,
+        for_peer: str | None = None,
     ) -> dict[str, Any]:
         clean_room = _clean_room(room)
         safe_after = max(0, int(after_seq))
         safe_limit = max(1, min(200, int(limit)))
+        safe_tail = max(1, min(200, int(tail))) if tail is not None else None
+        safe_max_chars = max(64, int(max_body_chars)) if max_body_chars is not None else None
         clean_exclude = exclude_sender.strip() if exclude_sender else None
+        clean_for_peer = for_peer.strip() if for_peer else None
+        # When filtering by target peer in Python, over-fetch slightly so limit isn't starved by chatter.
+        sql_limit = min(200, safe_limit * 3) if clean_for_peer else safe_limit
 
         with self._lock:
             room_row = self._conn.execute(
@@ -972,7 +1131,32 @@ class BridgeStore:
                 (clean_room,),
             ).fetchall()
 
-            if clean_exclude:
+            if safe_tail is not None:
+                tail_fetch = min(200, safe_tail * 3) if clean_for_peer else safe_tail
+                if clean_exclude:
+                    rows = self._conn.execute(
+                        """
+                        SELECT room, seq, sender, kind, body, meta_json, created_at
+                        FROM messages
+                        WHERE room = ? AND seq > ? AND sender != ?
+                        ORDER BY seq DESC
+                        LIMIT ?
+                        """,
+                        (clean_room, safe_after, clean_exclude, tail_fetch),
+                    ).fetchall()
+                else:
+                    rows = self._conn.execute(
+                        """
+                        SELECT room, seq, sender, kind, body, meta_json, created_at
+                        FROM messages
+                        WHERE room = ? AND seq > ?
+                        ORDER BY seq DESC
+                        LIMIT ?
+                        """,
+                        (clean_room, safe_after, tail_fetch),
+                    ).fetchall()
+                rows = list(reversed(rows))
+            elif clean_exclude:
                 rows = self._conn.execute(
                     """
                     SELECT room, seq, sender, kind, body, meta_json, created_at
@@ -981,7 +1165,7 @@ class BridgeStore:
                     ORDER BY seq ASC
                     LIMIT ?
                     """,
-                    (clean_room, safe_after, clean_exclude, safe_limit),
+                    (clean_room, safe_after, clean_exclude, sql_limit),
                 ).fetchall()
             else:
                 rows = self._conn.execute(
@@ -992,10 +1176,26 @@ class BridgeStore:
                     ORDER BY seq ASC
                     LIMIT ?
                     """,
-                    (clean_room, safe_after, safe_limit),
+                    (clean_room, safe_after, sql_limit),
                 ).fetchall()
 
         messages = [self._row_to_message(row) for row in rows]
+        if clean_for_peer:
+            messages = [m for m in messages if _message_targets_peer(m, clean_for_peer)]
+        if safe_tail is not None:
+            messages = messages[-safe_tail:]
+        else:
+            messages = messages[:safe_limit]
+
+        if safe_max_chars is not None:
+            for m in messages:
+                raw_body = m["body"]
+                if len(raw_body) > safe_max_chars:
+                    dropped = len(raw_body) - safe_max_chars
+                    m["body"] = raw_body[:safe_max_chars] + f"\n… [truncated {dropped} chars]"
+                    m["body_truncated"] = True
+                    m["original_length"] = len(raw_body)
+
         peers = _enrich_peers(peer_rows)
         return {
             "room": clean_room,
@@ -1022,12 +1222,15 @@ class BridgeStore:
         branch: str | None = None,
         task: str | None = None,
         cwd: str | None = None,
+        only_for_me: bool = False,
+        max_body_chars: int | None = None,
     ) -> dict[str, Any]:
         clean_room = _clean_room(room)
         clean_me = _clean_sender(me)
         safe_after = max(0, int(after_seq))
         safe_timeout = max(1, min(240, int(timeout_sec)))
         exclude = None if include_self else clean_me
+        target_peer = clean_me if only_for_me else None
 
         self._touch_peer_sync(
             room=clean_room,
@@ -1051,6 +1254,8 @@ class BridgeStore:
                     after_seq=safe_after,
                     limit=limit,
                     exclude_sender=exclude,
+                    for_peer=target_peer,
+                    max_body_chars=max_body_chars,
                 )
                 if snapshot["messages"]:
                     got_messages = True
@@ -1069,6 +1274,8 @@ class BridgeStore:
                             after_seq=safe_after,
                             limit=limit,
                             exclude_sender=exclude,
+                            for_peer=target_peer,
+                            max_body_chars=max_body_chars,
                         )
                         if snapshot["messages"]:
                             got_messages = True
@@ -1131,11 +1338,51 @@ class BridgeStore:
         sender: str = "system",
         summary: str = "",
     ) -> dict[str, Any]:
+        clean_room = _clean_room(room)
+        clean_sender = _clean_sender(sender)
         clean_summary = summary.strip()
+
+        # Idempotent guard: if already closed and latest message is already 'done', avoid duplicate close spam.
+        idempotent_hit: dict[str, Any] | None = None
+        with self._lock:
+            existing_room = self._conn.execute(
+                "SELECT status, summary FROM rooms WHERE name = ?",
+                (clean_room,),
+            ).fetchone()
+            if existing_room is not None and existing_room["status"] == "closed":
+                last_row = self._conn.execute(
+                    "SELECT seq, kind, created_at FROM messages WHERE room = ? ORDER BY seq DESC LIMIT 1",
+                    (clean_room,),
+                ).fetchone()
+                if last_row is not None and last_row["kind"] == "done":
+                    final_summary = (existing_room["summary"] or "").strip() or clean_summary
+                    if clean_summary and not (existing_room["summary"] or "").strip():
+                        self._conn.execute(
+                            "UPDATE rooms SET summary = ?, updated_at = ? WHERE name = ?",
+                            (final_summary, _utc_now(), clean_room),
+                        )
+                        self._conn.commit()
+                    idempotent_hit = {
+                        "ok": True,
+                        "room": clean_room,
+                        "seq": int(last_row["seq"]),
+                        "sender": clean_sender,
+                        "kind": "done",
+                        "created_at": last_row["created_at"],
+                        "room_status": "closed",
+                        "already_closed": True,
+                        "summary": final_summary,
+                        "waiting_peers": [],
+                        "other_peers": [],
+                    }
+        if idempotent_hit is not None:
+            idempotent_hit["global_watchers"] = self.get_global_watchers()
+            return idempotent_hit
+
         body = f"Room closed. Summary: {clean_summary}" if clean_summary else "Room closed."
         res = self._post_sync(
-            room=room,
-            sender=sender,
+            room=clean_room,
+            sender=clean_sender,
             body=body,
             kind="done",
             meta={"room_closed": True},
@@ -1145,8 +1392,473 @@ class BridgeStore:
         )
         await self._notify_room(res["room"])
         res["room_status"] = "closed"
+        res["already_closed"] = False
         res["summary"] = clean_summary
         return res
+
+    # ---- Atomic FIFO Resource Locks & Lease Queue ----
+
+    def _gc_expired_locks_in_tx(self, now_iso: str) -> list[str]:
+        """Expire elapsed leases, prune stale queue entries, and FIFO-promote queued waiters."""
+        changed: list[str] = []
+        expired_locks = self._conn.execute(
+            "SELECT resource FROM resource_locks WHERE expires_at <= ?",
+            (now_iso,),
+        ).fetchall()
+        for row in expired_locks:
+            res = row["resource"]
+            self._conn.execute("DELETE FROM resource_locks WHERE resource = ?", (res,))
+            changed.append(res)
+
+        stale_cutoff = _utc_after(-LOCK_QUEUE_STALE_SEC)
+        stale_q = self._conn.execute(
+            "SELECT DISTINCT resource FROM resource_lock_queue WHERE updated_at <= ?",
+            (stale_cutoff,),
+        ).fetchall()
+        if stale_q:
+            self._conn.execute(
+                "DELETE FROM resource_lock_queue WHERE updated_at <= ?",
+                (stale_cutoff,),
+            )
+            for row in stale_q:
+                if row["resource"] not in changed:
+                    changed.append(row["resource"])
+
+        # Promote head of queue for any queued resource that currently has no active holder.
+        orphaned = self._conn.execute(
+            """
+            SELECT DISTINCT q.resource
+            FROM resource_lock_queue q
+            LEFT JOIN resource_locks l ON l.resource = q.resource
+            WHERE l.resource IS NULL
+            """
+        ).fetchall()
+        for row in orphaned:
+            res = row["resource"]
+            nxt = self._conn.execute(
+                "SELECT * FROM resource_lock_queue WHERE resource = ? ORDER BY id ASC LIMIT 1",
+                (res,),
+            ).fetchone()
+            if nxt is None:
+                continue
+            promo_ttl = max(LOCK_MIN_TTL_SEC, min(int(nxt["ttl_sec"]), LOCK_PROMOTED_MAX_TTL_SEC))
+            self._conn.execute(
+                """
+                INSERT INTO resource_locks (resource, holder, room, task, acquired_at, expires_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (res, nxt["requester"], nxt["room"], nxt["task"], now_iso, _utc_after(promo_ttl), now_iso),
+            )
+            self._conn.execute("DELETE FROM resource_lock_queue WHERE id = ?", (nxt["id"],))
+            if res not in changed:
+                changed.append(res)
+        return changed
+
+    def _gc_expired_locks_sync(self) -> list[str]:
+        now_iso = _utc_now()
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                changed = self._gc_expired_locks_in_tx(now_iso)
+                self._conn.execute("COMMIT")
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+            if changed:
+                self._event_version += 1
+        return changed
+
+    def _lock_snapshot_in_tx(self, resource: str) -> dict[str, Any] | None:
+        lock_row = self._conn.execute(
+            "SELECT * FROM resource_locks WHERE resource = ?",
+            (resource,),
+        ).fetchone()
+        q_rows = self._conn.execute(
+            "SELECT * FROM resource_lock_queue WHERE resource = ? ORDER BY id ASC",
+            (resource,),
+        ).fetchall()
+        if lock_row is None and not q_rows:
+            return None
+        queue = [
+            {
+                "position": idx + 1,
+                "requester": q["requester"],
+                "room": q["room"],
+                "task": q["task"],
+                "ttl_sec": int(q["ttl_sec"]),
+                "enqueued_at": q["enqueued_at"],
+                "waited_sec": _idle_seconds(q["enqueued_at"]) or 0,
+            }
+            for idx, q in enumerate(q_rows)
+        ]
+        return {
+            "resource": resource,
+            "holder": lock_row["holder"] if lock_row else None,
+            "holder_os": _infer_os(lock_row["holder"]) if lock_row else "unknown",
+            "room": lock_row["room"] if lock_row else "",
+            "task": lock_row["task"] if lock_row else "",
+            "acquired_at": lock_row["acquired_at"] if lock_row else None,
+            "expires_at": lock_row["expires_at"] if lock_row else None,
+            "held_sec": _idle_seconds(lock_row["acquired_at"]) if lock_row else 0,
+            "remaining_sec": _remaining_seconds(lock_row["expires_at"]) if lock_row else 0,
+            "queue_length": len(queue),
+            "queue": queue,
+        }
+
+    def list_locks(self, resource: str | None = None) -> list[dict[str, Any]]:
+        clean_res = _clean_resource(resource) if resource else None
+        now_iso = _utc_now()
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                changed = self._gc_expired_locks_in_tx(now_iso)
+                if clean_res:
+                    snap = self._lock_snapshot_in_tx(clean_res)
+                    result = [snap] if snap else []
+                else:
+                    names = [
+                        r["resource"]
+                        for r in self._conn.execute(
+                            """
+                            SELECT resource FROM resource_locks
+                            UNION
+                            SELECT resource FROM resource_lock_queue
+                            ORDER BY resource ASC
+                            """
+                        ).fetchall()
+                    ]
+                    result = []
+                    for name in names:
+                        snap = self._lock_snapshot_in_tx(name)
+                        if snap:
+                            result.append(snap)
+                self._conn.execute("COMMIT")
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+            if changed:
+                self._event_version += 1
+        return result
+
+    def _try_acquire_lock_sync(
+        self,
+        *,
+        resource: str,
+        holder: str,
+        room: str,
+        task: str,
+        ttl_sec: int,
+    ) -> tuple[dict[str, Any], bool]:
+        now_iso = _utc_now()
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                changed = bool(self._gc_expired_locks_in_tx(now_iso))
+                current = self._conn.execute(
+                    "SELECT * FROM resource_locks WHERE resource = ?",
+                    (resource,),
+                ).fetchone()
+                if current is None:
+                    self._conn.execute(
+                        """
+                        INSERT INTO resource_locks (resource, holder, room, task, acquired_at, expires_at, updated_at)
+                        VALUES (?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (resource, holder, room, task, now_iso, _utc_after(ttl_sec), now_iso),
+                    )
+                    self._conn.execute(
+                        "DELETE FROM resource_lock_queue WHERE resource = ? AND requester = ?",
+                        (resource, holder),
+                    )
+                    snap = self._lock_snapshot_in_tx(resource)
+                    self._conn.execute("COMMIT")
+                    return (
+                        {
+                            "ok": True,
+                            "status": "acquired",
+                            "renewed": False,
+                            **(snap or {"resource": resource, "holder": holder}),
+                        },
+                        True,
+                    )
+
+                if current["holder"] == holder:
+                    new_room = room or current["room"]
+                    new_task = task or current["task"]
+                    self._conn.execute(
+                        """
+                        UPDATE resource_locks
+                        SET room = ?, task = ?, expires_at = ?, updated_at = ?
+                        WHERE resource = ?
+                        """,
+                        (new_room, new_task, _utc_after(ttl_sec), now_iso, resource),
+                    )
+                    snap = self._lock_snapshot_in_tx(resource)
+                    self._conn.execute("COMMIT")
+                    return (
+                        {
+                            "ok": True,
+                            "status": "acquired",
+                            "renewed": True,
+                            **(snap or {"resource": resource, "holder": holder}),
+                        },
+                        True,
+                    )
+
+                existing_q = self._conn.execute(
+                    "SELECT id FROM resource_lock_queue WHERE resource = ? AND requester = ?",
+                    (resource, holder),
+                ).fetchone()
+                if existing_q is None:
+                    self._conn.execute(
+                        """
+                        INSERT INTO resource_lock_queue (resource, requester, room, task, ttl_sec, enqueued_at, updated_at)
+                        VALUES (?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (resource, holder, room, task, ttl_sec, now_iso, now_iso),
+                    )
+                    changed = True
+                else:
+                    self._conn.execute(
+                        """
+                        UPDATE resource_lock_queue
+                        SET room = CASE WHEN ? != '' THEN ? ELSE room END,
+                            task = CASE WHEN ? != '' THEN ? ELSE task END,
+                            ttl_sec = ?,
+                            updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (room, room, task, task, ttl_sec, now_iso, existing_q["id"]),
+                    )
+                snap = self._lock_snapshot_in_tx(resource)
+                self._conn.execute("COMMIT")
+                pos = next(
+                    (q["position"] for q in (snap["queue"] if snap else []) if q["requester"] == holder),
+                    1,
+                )
+                return (
+                    {
+                        "ok": True,
+                        "status": "queued",
+                        "resource": resource,
+                        "requester": holder,
+                        "position": pos,
+                        "current_holder": snap["holder"] if snap else current["holder"],
+                        "holder_room": snap["room"] if snap else current["room"],
+                        "holder_task": snap["task"] if snap else current["task"],
+                        "holder_remaining_sec": snap["remaining_sec"] if snap else 0,
+                        "queue_length": snap["queue_length"] if snap else 1,
+                        "queue": snap["queue"] if snap else [],
+                    },
+                    changed,
+                )
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+
+    async def acquire_lock(
+        self,
+        resource: str,
+        holder: str,
+        room: str = "",
+        task: str = "",
+        ttl_sec: int = LOCK_DEFAULT_TTL_SEC,
+        wait_sec: int = 0,
+    ) -> dict[str, Any]:
+        clean_res = _clean_resource(resource)
+        clean_holder = _clean_sender(holder)
+        clean_room = room.strip()[:128]
+        clean_task = task.strip()[:200]
+        safe_ttl = max(LOCK_MIN_TTL_SEC, min(LOCK_MAX_TTL_SEC, int(ttl_sec)))
+        safe_wait = max(0, min(240, int(wait_sec)))
+
+        res, changed = self._try_acquire_lock_sync(
+            resource=clean_res,
+            holder=clean_holder,
+            room=clean_room,
+            task=clean_task,
+            ttl_sec=safe_ttl,
+        )
+        if changed:
+            await self._notify_lock(clean_res)
+        if res["status"] == "acquired" or safe_wait <= 0:
+            return res
+
+        lcond = self._get_lock_condition(clean_res)
+        deadline = time.monotonic() + safe_wait
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return res
+            holder_rem = max(0.5, float(res.get("holder_remaining_sec") or 10))
+            step = min(remaining, holder_rem + 0.25, 15.0)
+            try:
+                async with lcond:
+                    res, changed = self._try_acquire_lock_sync(
+                        resource=clean_res,
+                        holder=clean_holder,
+                        room=clean_room,
+                        task=clean_task,
+                        ttl_sec=safe_ttl,
+                    )
+                    if res["status"] == "acquired":
+                        break
+                    await asyncio.wait_for(lcond.wait(), timeout=step)
+            except asyncio.TimeoutError:
+                pass
+            res, changed = self._try_acquire_lock_sync(
+                resource=clean_res,
+                holder=clean_holder,
+                room=clean_room,
+                task=clean_task,
+                ttl_sec=safe_ttl,
+            )
+            if changed:
+                await self._notify_lock(clean_res)
+            if res["status"] == "acquired":
+                return res
+        if changed:
+            await self._notify_lock(clean_res)
+        return res
+
+    async def renew_lock(
+        self,
+        resource: str,
+        holder: str,
+        ttl_sec: int = LOCK_DEFAULT_TTL_SEC,
+        task: str | None = None,
+    ) -> dict[str, Any]:
+        clean_res = _clean_resource(resource)
+        clean_holder = _clean_sender(holder)
+        safe_ttl = max(LOCK_MIN_TTL_SEC, min(LOCK_MAX_TTL_SEC, int(ttl_sec)))
+        now_iso = _utc_now()
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                self._gc_expired_locks_in_tx(now_iso)
+                current = self._conn.execute(
+                    "SELECT * FROM resource_locks WHERE resource = ?",
+                    (clean_res,),
+                ).fetchone()
+                if current is None or current["holder"] != clean_holder:
+                    snap = self._lock_snapshot_in_tx(clean_res)
+                    self._conn.execute("COMMIT")
+                    return {
+                        "ok": False,
+                        "status": "not_holder",
+                        "resource": clean_res,
+                        "current_holder": snap["holder"] if snap else None,
+                        "remaining_sec": snap["remaining_sec"] if snap else 0,
+                    }
+                new_task = task.strip()[:200] if task is not None and task.strip() else current["task"]
+                self._conn.execute(
+                    "UPDATE resource_locks SET task = ?, expires_at = ?, updated_at = ? WHERE resource = ?",
+                    (new_task, _utc_after(safe_ttl), now_iso, clean_res),
+                )
+                snap = self._lock_snapshot_in_tx(clean_res)
+                self._conn.execute("COMMIT")
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+        await self._notify_lock(clean_res)
+        return {"ok": True, "status": "renewed", **(snap or {"resource": clean_res, "holder": clean_holder})}
+
+    async def release_lock(
+        self,
+        resource: str,
+        holder: str | None = None,
+        force: bool = False,
+        clear_queue: bool = False,
+        summary: str = "",
+    ) -> dict[str, Any]:
+        clean_res = _clean_resource(resource)
+        clean_holder = holder.strip() if holder else None
+        now_iso = _utc_now()
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                self._gc_expired_locks_in_tx(now_iso)
+                current = self._conn.execute(
+                    "SELECT * FROM resource_locks WHERE resource = ?",
+                    (clean_res,),
+                ).fetchone()
+
+                if not force:
+                    if not clean_holder:
+                        self._conn.execute("COMMIT")
+                        raise ValueError("holder is required unless force=True")
+                    if current is None or current["holder"] != clean_holder:
+                        # Allow a queued requester to cleanly cancel its own queue spot.
+                        q_del = self._conn.execute(
+                            "DELETE FROM resource_lock_queue WHERE resource = ? AND requester = ?",
+                            (clean_res, clean_holder),
+                        ).rowcount
+                        snap = self._lock_snapshot_in_tx(clean_res)
+                        self._conn.execute("COMMIT")
+                        if q_del > 0:
+                            status_out = {
+                                "ok": True,
+                                "status": "dequeued",
+                                "resource": clean_res,
+                                "requester": clean_holder,
+                                "current_holder": snap["holder"] if snap else None,
+                                "queue": snap["queue"] if snap else [],
+                            }
+                            did_change = True
+                        else:
+                            status_out = {
+                                "ok": current is None,
+                                "status": "already_free" if current is None else "not_holder",
+                                "resource": clean_res,
+                                "current_holder": current["holder"] if current else None,
+                                "queue": snap["queue"] if snap else [],
+                            }
+                            did_change = False
+                        if did_change:
+                            pass
+                        else:
+                            return status_out
+                    else:
+                        prev_holder = current["holder"]
+                        self._conn.execute("DELETE FROM resource_locks WHERE resource = ?", (clean_res,))
+                        if clear_queue:
+                            self._conn.execute("DELETE FROM resource_lock_queue WHERE resource = ?", (clean_res,))
+                        self._gc_expired_locks_in_tx(now_iso)
+                        snap = self._lock_snapshot_in_tx(clean_res)
+                        self._conn.execute("COMMIT")
+                        status_out = {
+                            "ok": True,
+                            "status": "released",
+                            "resource": clean_res,
+                            "previous_holder": prev_holder,
+                            "promoted_holder": snap["holder"] if snap else None,
+                            "summary": summary.strip(),
+                            "queue": snap["queue"] if snap else [],
+                        }
+                else:
+                    prev_holder = current["holder"] if current else None
+                    self._conn.execute("DELETE FROM resource_locks WHERE resource = ?", (clean_res,))
+                    if clear_queue:
+                        self._conn.execute("DELETE FROM resource_lock_queue WHERE resource = ?", (clean_res,))
+                    self._gc_expired_locks_in_tx(now_iso)
+                    snap = self._lock_snapshot_in_tx(clean_res)
+                    self._conn.execute("COMMIT")
+                    status_out = {
+                        "ok": True,
+                        "status": "force_released",
+                        "resource": clean_res,
+                        "previous_holder": prev_holder,
+                        "promoted_holder": snap["holder"] if snap else None,
+                        "cleared_queue": clear_queue,
+                        "summary": summary.strip(),
+                        "queue": snap["queue"] if snap else [],
+                    }
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+
+        await self._notify_lock(clean_res)
+        return status_out
 
     def get_global_watchers(self) -> list[str]:
         with self._lock:
@@ -1455,28 +2167,47 @@ class BridgeStore:
     def get_dashboard_overview(self, status: str = "all") -> dict[str, Any]:
         rooms = self.list_rooms(status=status)
         global_watchers = self.get_global_watchers()
+        locks = self.list_locks()
 
         with self._lock:
             msg_total_row = self._conn.execute(
                 "SELECT COUNT(*) AS cnt FROM messages WHERE room != '__any__'"
             ).fetchone()
             total_messages = int(msg_total_row["cnt"]) if msg_total_row else 0
-            recent_rows = self._conn.execute(
-                """
-                SELECT room, seq, sender, kind, body, meta_json, created_at
-                FROM messages
-                WHERE room != '__any__'
-                ORDER BY room ASC, seq ASC
-                """
-            ).fetchall()
+
+            # Fetch only the latest 6 messages per displayed room via indexed window query
+            # instead of scanning the entire historical messages table on every refresh.
+            recent_rows: list[sqlite3.Row] = []
+            if rooms:
+                room_names = [r["room"] for r in rooms]
+                placeholders = ",".join("?" for _ in room_names)
+                recent_rows = self._conn.execute(
+                    f"""
+                    SELECT room, seq, sender, kind, body, meta_json, created_at
+                    FROM (
+                        SELECT room, seq, sender, kind, body, meta_json, created_at,
+                               ROW_NUMBER() OVER (PARTITION BY room ORDER BY seq DESC) AS rn
+                        FROM messages
+                        WHERE room IN ({placeholders})
+                    )
+                    WHERE rn <= 6
+                    ORDER BY room ASC, seq ASC
+                    """,
+                    room_names,
+                ).fetchall()
+
+            status_counts = {
+                row["status"]: int(row["cnt"])
+                for row in self._conn.execute(
+                    "SELECT status, COUNT(*) AS cnt FROM rooms WHERE name != '__any__' GROUP BY status"
+                ).fetchall()
+            }
 
         msgs_by_room: dict[str, list[dict[str, Any]]] = {}
         for row in recent_rows:
             msgs_by_room.setdefault(row["room"], []).append(self._row_to_message(row))
 
         enriched_rooms: list[dict[str, Any]] = []
-        open_count = 0
-        closed_count = 0
         waiting_total = 0
         attention_count = 0
 
@@ -1524,18 +2255,12 @@ class BridgeStore:
             enriched_rooms.append(item)
 
             if r["status"] == "open":
-                open_count += 1
                 waiting_total += len(r["waiting_peers"])
                 if health["severity"] in {"warn", "danger"}:
                     attention_count += 1
-            else:
-                closed_count += 1
 
-        # Also count open/closed globally if filtered
-        if status != "all":
-            all_rooms = self.list_rooms(status="all")
-            open_count = sum(1 for r in all_rooms if r["status"] == "open")
-            closed_count = sum(1 for r in all_rooms if r["status"] == "closed")
+        open_count = status_counts.get("open", 0)
+        closed_count = status_counts.get("closed", 0)
 
         return {
             "version": self._event_version,
@@ -1547,6 +2272,7 @@ class BridgeStore:
             "attention_count": attention_count,
             "total_messages": total_messages,
             "global_watchers": global_watchers,
+            "locks": locks,
             "rooms": enriched_rooms,
         }
 

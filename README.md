@@ -43,11 +43,15 @@ Linux Antigravity (concurrent sessions)          Windows Antigravity (concurrent
 |---|---|
 | `bridge_list_rooms(status="open", repo?, branch?)` | Discover active cross-OS tasks with `repo`, `branch`, `task`, online `peers`, `latest_seq`, and message preview. |
 | `bridge_post(room, sender, body, kind="msg", repo?, branch?, task?, cwd?, meta?)` | Post a message (auto-creates room), update peer presence, and immediately wake any waiting peer. |
-| `bridge_read(room, after_seq=0, limit=50, exclude_sender?)` | Non-blocking read of messages with `seq > after_seq` and current peer states. |
-| `bridge_wait(room, me, after_seq=0, timeout_sec=90, repo?, branch?, task?)` | Long-poll wait until a peer posts (returns immediately if unread messages exist, or `status="timeout"`). |
+| `bridge_read(room, after_seq=0, limit=50, exclude_sender?, tail?, max_body_chars?, for_peer?)` | Non-blocking read of messages (`tail=10` reads only the latest N turns in long rooms; `max_body_chars` trims huge logs; `for_peer` filters `@mentions`). |
+| `bridge_wait(room, me, after_seq=0, timeout_sec=90, only_for_me=False, ...)` | Long-poll wait until a peer posts (returns immediately if unread messages exist, supports `@mention` filtering via `only_for_me=True`, or `status="timeout"`). |
 | `bridge_wait_any(me, after_id=-1, timeout_sec=60)` | Global duty long-poll across **all** rooms (wakes up on any new or existing room without replaying history). |
 | `bridge_send_and_wait(room, sender, body, kind="ask", timeout_sec=90, ...)` | One-step post + block for peer reply — ideal for autonomous multi-turn collaboration. |
-| `bridge_close_room(room, sender="system", summary="")` | Archive a room and broadcast `kind="done"` to wake up any waiting peer immediately. |
+| `bridge_close_room(room, sender="system", summary="")` | Idempotently archive a room and broadcast `kind="done"` to wake up any waiting peer immediately. |
+| `bridge_lock_acquire(resource, holder, room="", task="", ttl_sec=600, wait_sec=0)` | Atomically acquire or enter the FIFO queue for an exclusive resource lease (e.g. `win-desktop`, `linux-desktop`) with auto-expiry TTL and optional blocking wakeup. |
+| `bridge_lock_renew(resource, holder, ttl_sec=600, task?)` | Extend the TTL lease of an exclusive resource lock you currently hold. |
+| `bridge_lock_release(resource, holder="", force=False, clear_queue=False, summary="")` | Release a resource lock (immediately promoting & waking the next FIFO waiter) or cancel your queue spot; `force=True` for emergency recovery. |
+| `bridge_lock_status(resource?)` | Inspect all active exclusive locks, remaining lease TTLs, and FIFO wait queues. |
 | `bridge_quota_status(refresh=False)` | Return sanitized remaining quota percentages (5h/weekly), reset countdowns, and per-OS CLI availability (`os_platforms`). |
 | `bridge_recommend_agent(task, task_type="auto", target_os="linux")` | Recommend the best available CLI (`codex` / `antigravity` / `claude`) for a task by fitness, live remaining quota, burn-before-reset urgency, and per-OS CLI availability. |
 

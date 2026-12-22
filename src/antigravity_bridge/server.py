@@ -314,6 +314,8 @@ Auto-Discovery & Room Pairing (Do NOT ask the user to manually copy/paste or inv
 6. For short waits (<2 min), use `bridge_send_and_wait` or `bridge_wait`. For longer or always-on listening (zero tokens, no 8-minute cap), launch `bridge_watch.mjs` as a background command (`node ~/.local/share/antigravity-bridge/bridge_watch.mjs --room <room> --me <sender> --after <seq>`, or `--any-room --me <sender>` for an on-duty listener) and end your turn to sleep; re-arm `bridge_watch.mjs` with the latest `seq` after each reply unless the user explicitly asks to stop listening.
 7. Check `waiting_peers`, `global_watchers`, and `other_peers` returned by `bridge_post` and `bridge_list_rooms` to see immediately whether the peer is live-waiting (`live_waiting: true`) or idle.
 8. When both sides have confirmed completion with no pending follow-up action, the confirming side MUST call `bridge_close_room` instead of posting a trailing `reply` ("got it / all pass") and waiting forever in that room; use `--any-room` for standing readiness on future tasks.
+9. Before driving real physical desktop mouse/keyboard/window focus on Windows or Linux, ALWAYS acquire an atomic FIFO lease lock (`bridge_lock_acquire(resource="win-desktop"|"linux-desktop", holder=<sender>, room=<room>, task=<short>, ttl_sec=600, wait_sec=120)`) instead of manually negotiating queue numbers in chat, renew if needed, and call `bridge_lock_release` immediately after freeing the desktop so the next queued agent wakes up automatically.
+10. When joining a long room (>20 messages), use `bridge_read(room, tail=10)` to inspect recent turns without flooding context; in multi-agent rooms, address peers with `@peer` (or `to=["peer"]`) and optionally wait with `only_for_me=True`.
 """.strip()
 
 
@@ -377,7 +379,8 @@ def build_app(
         description=(
             "Post a message to a task room (auto-creates room if needed), update room/peer context "
             "(repo, branch, task, cwd), and immediately wake any peer waiting in that room. "
-            "kind is one of: msg, ask, reply, result, handoff, blocker, done."
+            "kind is one of: msg, ask, reply, result, handoff, blocker, done. "
+            "Optional `to` (list of peer ids or single id) or leading `@peer` mentions tag recipients."
         ),
     )
     async def bridge_post(
@@ -391,6 +394,7 @@ def build_app(
         branch: str | None = None,
         task: str | None = None,
         cwd: str | None = None,
+        to: list[str] | str | None = None,
     ) -> dict[str, Any]:
         return await store.post_message(
             room=room,
@@ -403,13 +407,16 @@ def build_app(
             branch=branch,
             task=task,
             cwd=cwd,
+            to=to,
         )
 
     @mcp.tool(
         name="bridge_read",
         description=(
             "Non-blocking read of messages and active peer states in a room with seq > after_seq. "
-            "Optionally pass exclude_sender (e.g. your own sender id) to only see peer messages."
+            "Pass `tail=10` to fetch only the latest N messages in long rooms without flooding context, "
+            "`max_body_chars` to cap huge logs, `exclude_sender` to skip your own messages, or `for_peer` "
+            "to filter targeted @mention traffic."
         ),
     )
     async def bridge_read(
@@ -417,12 +424,18 @@ def build_app(
         after_seq: int = 0,
         limit: int = 50,
         exclude_sender: str | None = None,
+        tail: int | None = None,
+        max_body_chars: int | None = None,
+        for_peer: str | None = None,
     ) -> dict[str, Any]:
         return store.read_messages(
             room=room,
             after_seq=after_seq,
             limit=limit,
             exclude_sender=exclude_sender,
+            tail=tail,
+            max_body_chars=max_body_chars,
+            for_peer=for_peer,
         )
 
     @mcp.tool(
@@ -430,6 +443,7 @@ def build_app(
         description=(
             "Register yourself as waiting in `room` (with optional repo/branch/task/cwd context) and "
             "long-poll for new peer messages with seq > after_seq (excluding `me` by default). "
+            "Set `only_for_me=True` in multi-agent rooms to ignore messages addressed only to other @peers. "
             "Returns immediately if unread messages exist, wakes immediately when peer posts, "
             "or returns status='timeout' after timeout_sec (1..240, default 90)."
         ),
@@ -444,6 +458,8 @@ def build_app(
         branch: str | None = None,
         task: str | None = None,
         cwd: str | None = None,
+        only_for_me: bool = False,
+        max_body_chars: int | None = None,
     ) -> dict[str, Any]:
         return await store.wait_for_messages(
             room=room,
@@ -455,6 +471,8 @@ def build_app(
             branch=branch,
             task=task,
             cwd=cwd,
+            only_for_me=only_for_me,
+            max_body_chars=max_body_chars,
         )
 
     @mcp.tool(
@@ -561,14 +579,92 @@ def build_app(
             os_platforms=quotas.os_platforms,
         )
 
+    @mcp.tool(
+        name="bridge_lock_acquire",
+        description=(
+            "Atomically acquire an exclusive FIFO lease lock on a shared physical resource "
+            "(e.g. 'win-desktop', 'linux-desktop', 'release-publish') before running real mouse/keyboard/GUI "
+            "automation. If already held, atomically appends you to the FIFO queue and optionally blocks up "
+            "to `wait_sec` (0..240) until promoted. Auto-expires after `ttl_sec` (30..3600, default 600)."
+        ),
+    )
+    async def bridge_lock_acquire(
+        resource: str,
+        holder: str,
+        room: str = "",
+        task: str = "",
+        ttl_sec: int = 600,
+        wait_sec: int = 0,
+    ) -> dict[str, Any]:
+        return await store.acquire_lock(
+            resource=resource,
+            holder=holder,
+            room=room,
+            task=task,
+            ttl_sec=ttl_sec,
+            wait_sec=wait_sec,
+        )
+
+    @mcp.tool(
+        name="bridge_lock_renew",
+        description="Extend the lease TTL of a resource lock you currently hold.",
+    )
+    async def bridge_lock_renew(
+        resource: str,
+        holder: str,
+        ttl_sec: int = 600,
+        task: str | None = None,
+    ) -> dict[str, Any]:
+        return await store.renew_lock(
+            resource=resource,
+            holder=holder,
+            ttl_sec=ttl_sec,
+            task=task,
+        )
+
+    @mcp.tool(
+        name="bridge_lock_release",
+        description=(
+            "Release an exclusive resource lock (immediately promoting and waking the next FIFO queued waiter), "
+            "or remove yourself from the FIFO queue if waiting. Pass force=True only for emergency recovery."
+        ),
+    )
+    async def bridge_lock_release(
+        resource: str,
+        holder: str = "",
+        force: bool = False,
+        clear_queue: bool = False,
+        summary: str = "",
+    ) -> dict[str, Any]:
+        return await store.release_lock(
+            resource=resource,
+            holder=holder or None,
+            force=force,
+            clear_queue=clear_queue,
+            summary=summary,
+        )
+
+    @mcp.tool(
+        name="bridge_lock_status",
+        description=(
+            "Inspect all active exclusive resource locks, remaining lease TTLs, and FIFO wait queues "
+            "(optionally filtered to a single `resource` such as 'win-desktop' or 'linux-desktop')."
+        ),
+    )
+    async def bridge_lock_status(resource: str | None = None) -> dict[str, Any]:
+        locks = store.list_locks(resource=resource)
+        return {"resource_filter": resource, "locks": locks}
+
     @mcp.custom_route("/health", methods=["GET"])
     async def health_check(_request: Request) -> JSONResponse:
         open_rooms = store.list_rooms(status="open")
+        locks = store.list_locks()
         return JSONResponse(
             {
                 "ok": True,
                 "service": "antigravity-agent-bridge",
                 "open_rooms": len(open_rooms),
+                "active_locks": len(locks),
                 "host_network": net_monitor.get_status(),
             }
         )
@@ -673,6 +769,40 @@ def build_app(
         summary = str(payload.get("summary") or "").strip()
         try:
             res = await store.close_room(room=room, sender=sender, summary=summary)
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        return JSONResponse(res)
+
+    @mcp.custom_route("/api/locks", methods=["GET"])
+    async def api_locks(request: Request) -> JSONResponse:
+        resource = request.query_params.get("resource", "").strip() or None
+        try:
+            locks = store.list_locks(resource=resource)
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        return JSONResponse({"locks": locks}, headers={"Cache-Control": "no-store"})
+
+    @mcp.custom_route("/api/lock/release", methods=["POST"])
+    async def api_lock_release(request: Request) -> JSONResponse:
+        if err := _check_ui_write_csrf(request):
+            return err
+        try:
+            payload = await request.json()
+        except Exception:
+            return JSONResponse({"error": "invalid JSON body"}, status_code=400)
+        resource = str(payload.get("resource") or "").strip()
+        holder = str(payload.get("holder") or "").strip() or None
+        force = bool(payload.get("force", True))
+        clear_queue = bool(payload.get("clear_queue", False))
+        summary = str(payload.get("summary") or "").strip()
+        try:
+            res = await store.release_lock(
+                resource=resource,
+                holder=holder,
+                force=force,
+                clear_queue=clear_queue,
+                summary=summary,
+            )
         except ValueError as exc:
             return JSONResponse({"error": str(exc)}, status_code=400)
         return JSONResponse(res)

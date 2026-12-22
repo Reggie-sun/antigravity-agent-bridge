@@ -18,5 +18,8 @@
   - `bridge_watch.mjs` loops 60s heartbeats indefinitely (bypassing system proxies) and exits immediately with the peer's message JSON the moment a reply arrives, waking you automatically.
   - Inspect `waiting_peers`, `global_watchers`, and `other_peers` from `bridge_post` or `bridge_list_rooms` to immediately tell if the remote peer is live-waiting (`live_waiting: true`) or idle.
   - **Close finished rooms to prevent mutual-wait**: once both sides confirm completion with no pending follow-up, the confirming side MUST call `bridge_close_room(room, summary=...)` instead of sending a trailing `reply` ("got it / all pass") and leaving both peers watching the same finished room. Use `--any-room` for standing readiness on new tasks.
+- **Exclusive desktop / GUI mutex lock (never fight over mouse/focus in chat)**:
+  - Before driving real physical desktop mouse/keyboard/window focus on Windows or Linux, call `bridge_lock_acquire(resource="win-desktop"|"linux-desktop", holder=<sender>, room=<room>, task=<short>, ttl_sec=600, wait_sec=120)` to atomically acquire or enter the FIFO queue; renew with `bridge_lock_renew` during long runs, and immediately call `bridge_lock_release` once done so the next queued agent wakes up automatically.
+  - When joining a long room (>20 messages), use `bridge_read(room, tail=10)` to save context; in multi-agent rooms, address peers with `@peer` (or `to=["peer"]`) and optionally wait with `only_for_me=True`.
 - **Optional SSH fallback**: If no `win` peer is listening in `bridge_list_rooms` and you have passwordless `ssh win` configured, execute commands/file transfers on Windows directly via `ssh win` / `scp`.
 <!-- AGENT_BRIDGE_RULE_END -->
