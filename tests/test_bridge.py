@@ -857,6 +857,103 @@ class TestSmartRouter(unittest.TestCase):
         dumped = json.dumps(agg)
         for forbidden in ("example.com", "secret-id", "private-alias", "Private Name"):
             self.assertNotIn(forbidden, dumped)
+        self.assertEqual(agg["best_seat"], "#1")
+        self.assertEqual(len(agg["accounts"]), 1)
+        self.assertEqual(agg["accounts"][0]["label"], "#1")
+
+        multi = _aggregate_hub_snapshot(
+            "antigravity",
+            {
+                "summary": {"service_running": True},
+                "accounts": [
+                    {
+                        "id": "personal",
+                        "slot": 1,
+                        "email": "p@example.com",
+                        "alias": "personal",
+                        "status": "warning",
+                        "enabled": True,
+                        "paused": False,
+                        "five_hour": {"remaining_percent": 78.0, "resets_at": "2026-12-22T18:30:00Z"},
+                        "weekly": {"remaining_percent": 26.0, "resets_at": "2026-12-24T17:00:00Z"},
+                    },
+                    {
+                        "id": "agy02",
+                        "slot": 2,
+                        "email": "e@example.com",
+                        "status": "exhausted",
+                        "enabled": True,
+                        "paused": False,
+                        "weekly": {"remaining_percent": 0.0, "resets_at": "2026-12-25T00:00:00Z"},
+                    },
+                    {
+                        "id": "agy07",
+                        "slot": 7,
+                        "email": "fresh@example.com",
+                        "alias": "agy07",
+                        "status": "available",
+                        "enabled": True,
+                        "paused": False,
+                        "five_hour": {"remaining_percent": 99.7, "resets_at": "2026-12-22T22:48:00Z"},
+                        "weekly": {"remaining_percent": 99.9, "resets_at": "2026-12-29T17:48:00Z"},
+                    },
+                ],
+            },
+        )
+        self.assertEqual(multi["available_accounts"], 2)
+        self.assertEqual(multi["total_accounts"], 3)
+        self.assertEqual(multi["best_seat"], "#7")
+        self.assertEqual([a["label"] for a in multi["accounts"]], ["#7", "#1", "#2"])
+        multi_dump = json.dumps(multi)
+        for forbidden in ("example.com", "personal", "agy07", "agy02"):
+            self.assertNotIn(forbidden, multi_dump)
+
+        # Verify QuotaProvider fast-path reads local loopback Hub /api/snapshot and populates per-seat countdowns
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        import threading as _th
+
+        now_iso_5h = (datetime.now(timezone.utc) + timedelta(hours=2)).isoformat()
+        now_iso_wk = (datetime.now(timezone.utc) + timedelta(days=3)).isoformat()
+        fake_hub_payload = {
+            "platforms": {
+                "antigravity": {
+                    "summary": {"service_running": True},
+                    "accounts": [
+                        {"slot": 1, "email": "a@secret.test", "status": "available", "five_hour": {"remaining_percent": 78.0, "resets_at": now_iso_5h}, "weekly": {"remaining_percent": 26.0, "resets_at": now_iso_wk}},
+                        {"slot": 7, "email": "b@secret.test", "status": "available", "five_hour": {"remaining_percent": 100.0, "resets_at": now_iso_5h}, "weekly": {"remaining_percent": 100.0, "resets_at": now_iso_wk}},
+                    ],
+                }
+            }
+        }
+
+        class _HubMock(BaseHTTPRequestHandler):
+            def log_message(self, fmt: str, *args: object) -> None:
+                return
+
+            def do_GET(self) -> None:  # noqa: N802
+                body = json.dumps(fake_hub_payload).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), _HubMock)
+        port = srv.server_address[1]
+        th = _th.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            qp_http = QuotaProvider(hub_url=f"http://127.0.0.1:{port}", ttl_sec=30)
+            snap_http = qp_http.get_snapshot(wait_if_empty=True)
+            self.assertEqual(len(snap_http["platforms"]), 1)
+            ag_http = snap_http["platforms"][0]
+            self.assertEqual(ag_http["available_accounts"], 2)
+            self.assertEqual([a["label"] for a in ag_http["accounts"]], ["#7", "#1"])
+            self.assertIsNotNone(ag_http["accounts"][0]["five_hour_countdown"])
+            self.assertNotIn("secret.test", json.dumps(snap_http))
+        finally:
+            srv.shutdown()
+            srv.server_close()
 
         token = "testtoken_0123456789abcdef"
         with tempfile.TemporaryDirectory() as tmpdir:

@@ -10,6 +10,7 @@ account aliases, or tokens.
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import os
 import subprocess
@@ -19,6 +20,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 
 PLATFORMS = ("codex", "antigravity", "claude")
@@ -201,39 +203,84 @@ def _window_value(win: dict[str, Any] | None) -> tuple[float | None, str | None]
 
 
 def _aggregate_hub_snapshot(platform: str, raw_snap: dict[str, Any]) -> dict[str, Any]:
-    """Strip all PII and return strictly sanitized aggregate quota metrics."""
+    """Strip all PII and return strictly sanitized platform + anonymous per-seat quota metrics."""
     summary = raw_snap.get("summary") or {}
     accounts = raw_snap.get("accounts") or []
     service_running = bool(summary.get("service_running", False))
     total_accounts = len(accounts)
 
     eligible_accounts: list[dict[str, Any]] = []
+    all_seats: list[dict[str, Any]] = []
+    used_seat_nums: set[int] = set()
+    next_fallback_seat = 1
+
     for a in accounts:
         if not isinstance(a, dict):
             continue
-        if a.get("enabled") is False or a.get("paused") is True:
-            continue
-        if a.get("status") != "available":
-            continue
+        raw_slot = a.get("slot")
+        if isinstance(raw_slot, int) and not isinstance(raw_slot, bool) and raw_slot > 0 and raw_slot not in used_seat_nums:
+            seat_num = raw_slot
+        else:
+            while next_fallback_seat in used_seat_nums:
+                next_fallback_seat += 1
+            seat_num = next_fallback_seat
+        used_seat_nums.add(seat_num)
+
+        raw_status = str(a.get("status") or "unknown").strip().lower()
+        is_enabled = a.get("enabled") is not False and a.get("paused") is not True
+        is_available = is_enabled and raw_status in ("available", "warning")
+
         fh_pct, fh_reset = _window_value(a.get("five_hour"))
         wk_pct, wk_reset = _window_value(a.get("weekly"))
         eff_candidates = [p for p in (fh_pct, wk_pct) if p is not None]
         eff_pct = min(eff_candidates) if eff_candidates else None
-        eligible_accounts.append(
-            {
-                "five_hour_pct": fh_pct,
-                "five_hour_reset_at": fh_reset,
-                "weekly_pct": wk_pct,
-                "weekly_reset_at": wk_reset,
-                "effective_pct": eff_pct,
-            }
+
+        norm_status = (
+            "available"
+            if is_available and raw_status == "available"
+            else "warning"
+            if is_available
+            else "exhausted"
+            if raw_status in ("exhausted", "limited")
+            else "disabled"
+            if not is_enabled
+            else "unavailable"
         )
+        seat_entry = {
+            "seat": seat_num,
+            "label": f"#{seat_num}",
+            "status": norm_status,
+            "available": is_available,
+            "is_current": bool(a.get("is_current", False)),
+            "five_hour_pct": fh_pct,
+            "five_hour_reset_at": fh_reset,
+            "weekly_pct": wk_pct,
+            "weekly_reset_at": wk_reset,
+            "effective_pct": eff_pct,
+        }
+        all_seats.append(seat_entry)
+        if is_available:
+            eligible_accounts.append(seat_entry)
+
+    # Sort seats: available first (highest effective/weekly quota first, then seat#), then others by seat#.
+    all_seats.sort(
+        key=lambda x: (
+            0 if x["available"] else 1,
+            -(x["effective_pct"] if x["effective_pct"] is not None else -1.0),
+            -(x["weekly_pct"] if x["weekly_pct"] is not None else -1.0),
+            x["seat"],
+        )
+    )
 
     best: dict[str, Any] | None = None
     if eligible_accounts:
         best = max(
             eligible_accounts,
-            key=lambda x: (x["effective_pct"] if x["effective_pct"] is not None else -1.0),
+            key=lambda x: (
+                x["effective_pct"] if x["effective_pct"] is not None else -1.0,
+                x["weekly_pct"] if x["weekly_pct"] is not None else -1.0,
+                -x["seat"],
+            ),
         )
 
     return {
@@ -248,6 +295,8 @@ def _aggregate_hub_snapshot(platform: str, raw_snap: dict[str, Any]) -> dict[str
         "weekly_reset_at": best["weekly_reset_at"] if best else None,
         "effective_pct": best["effective_pct"] if best else None,
         "quota_known": bool(best and best["effective_pct"] is not None),
+        "best_seat": best["label"] if best else None,
+        "accounts": all_seats,
         "error": str(raw_snap.get("error"))[:120] if raw_snap.get("error") else None,
     }
 
@@ -488,11 +537,13 @@ class QuotaProvider:
         self,
         *,
         hub_path: str | None = None,
+        hub_url: str | None = None,
         json_path: str | None = None,
         os_platforms: dict[str, set[str]] | None = None,
         ttl_sec: float = 60.0,
     ) -> None:
         self.hub_path = (hub_path or "").strip() or None
+        self.hub_url = (hub_url or "").strip() or None
         self.json_path = (json_path or "").strip() or None
         self.os_platforms: dict[str, set[str]] = dict(os_platforms or {})
         self.ttl_sec = max(10.0, float(ttl_sec))
@@ -505,16 +556,52 @@ class QuotaProvider:
 
     @classmethod
     def from_env(cls) -> "QuotaProvider":
+        hub_path = os.environ.get("BRIDGE_AI_HUB_PATH")
+        hub_url = os.environ.get("BRIDGE_AI_HUB_URL")
+        if hub_url is None and hub_path:
+            hub_url = "http://127.0.0.1:47890"
         return cls(
-            hub_path=os.environ.get("BRIDGE_AI_HUB_PATH"),
+            hub_path=hub_path,
+            hub_url=hub_url,
             json_path=os.environ.get("BRIDGE_QUOTA_JSON"),
             os_platforms=parse_os_platforms(os.environ.get("BRIDGE_OS_PLATFORMS")),
-            ttl_sec=float(os.environ.get("BRIDGE_QUOTA_TTL_SEC", "60")),
+            ttl_sec=float(os.environ.get("BRIDGE_QUOTA_TTL_SEC", "30")),
         )
 
     @property
     def configured(self) -> bool:
-        return bool(self.json_path or self.hub_path)
+        return bool(self.json_path or self.hub_path or self.hub_url)
+
+    def _load_from_hub_http(self) -> list[dict[str, Any]] | None:
+        """Fast-path read from local loopback ai-account-hub cached /api/snapshot (avoids duplicate CLI polling)."""
+        if not self.hub_url:
+            return None
+        parsed = urlparse(self.hub_url)
+        host = (parsed.hostname or "").lower()
+        if parsed.scheme != "http" or host not in ("127.0.0.1", "localhost", "::1"):
+            return None
+        port = parsed.port or 47890
+        conn = http.client.HTTPConnection(host, port, timeout=2.5)
+        try:
+            conn.request("GET", "/api/snapshot", headers={"Accept": "application/json", "Host": f"{host}:{port}"})
+            resp = conn.getresponse()
+            raw = resp.read(4 * 1024 * 1024)
+            if resp.status != 200:
+                return None
+            snap = json.loads(raw.decode("utf-8"))
+        except (OSError, ValueError, http.client.HTTPException):
+            return None
+        finally:
+            conn.close()
+        platforms = snap.get("platforms") if isinstance(snap, dict) else None
+        if not isinstance(platforms, dict):
+            return None
+        result: list[dict[str, Any]] = []
+        for hub_key, plat in (("gpt", "codex"), ("antigravity", "antigravity"), ("claude", "claude")):
+            pdata = platforms.get(hub_key)
+            if isinstance(pdata, dict):
+                result.append(_aggregate_hub_snapshot(plat, pdata))
+        return result or None
 
     def _load_from_json(self) -> list[dict[str, Any]]:
         assert self.json_path is not None
@@ -575,8 +662,10 @@ class QuotaProvider:
         try:
             if self.json_path:
                 loaded = self._load_from_json()
-            elif self.hub_path:
-                loaded = self._load_from_hub()
+            else:
+                loaded = self._load_from_hub_http() or []
+                if not loaded and self.hub_path:
+                    loaded = self._load_from_hub()
         except Exception as exc:
             err = f"{type(exc).__name__}: {exc}"[:160]
         with self._lock:
@@ -631,6 +720,23 @@ class QuotaProvider:
                     if copy.get("weekly_reset_at")
                     else None
                 )
+                raw_accounts = copy.get("accounts")
+                if isinstance(raw_accounts, list):
+                    enriched_accounts = []
+                    for acc in raw_accounts:
+                        ac = dict(acc)
+                        ac["five_hour_countdown"] = (
+                            format_countdown(_seconds_until(ac.get("five_hour_reset_at"), now))
+                            if ac.get("five_hour_reset_at")
+                            else None
+                        )
+                        ac["weekly_countdown"] = (
+                            format_countdown(_seconds_until(ac.get("weekly_reset_at"), now))
+                            if ac.get("weekly_reset_at")
+                            else None
+                        )
+                        enriched_accounts.append(ac)
+                    copy["accounts"] = enriched_accounts
                 items.append(copy)
             # Keep consistent order: codex, antigravity, claude
             order = {p: i for i, p in enumerate(PLATFORMS)}

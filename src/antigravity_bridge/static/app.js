@@ -17,6 +17,8 @@
     sseRetryTimer: null,
     refreshTimer: null,
     lastFlowCount: 0,
+    selectedQuotaSeat: {},
+    openQuotaPopover: null,
   };
 
   const el = {
@@ -1419,6 +1421,14 @@
     return "ok";
   }
 
+  function quotaSeatStatusText(status) {
+    if (status === "available") return "可用";
+    if (status === "warning") return "偏低";
+    if (status === "exhausted") return "耗尽";
+    if (status === "disabled") return "停用";
+    return "不可用";
+  }
+
   function renderQuotaStrip(snapshot) {
     if (!snapshot || !snapshot.configured || !Array.isArray(snapshot.platforms) || !snapshot.platforms.length) {
       el.quotaStrip.hidden = true;
@@ -1430,11 +1440,27 @@
     for (const p of snapshot.platforms) {
       const card = document.createElement("div");
       card.className = "quota-card";
+      card.dataset.platform = p.platform;
       const avail = Number(p.available_accounts || 0);
       const total = Number(p.total_accounts || 0);
-      const eff = p.effective_pct;
-      const eligible = Boolean(p.service_running) && avail > 0;
-      const tone = quotaTone(eff, eligible);
+      const accounts = Array.isArray(p.accounts) ? p.accounts : [];
+      const availSeats = accounts.filter((a) => a && a.available);
+      const otherSeats = accounts.filter((a) => a && !a.available);
+
+      const savedLabel = state.selectedQuotaSeat[p.platform];
+      let activeSeat = savedLabel ? accounts.find((a) => a.label === savedLabel) || null : null;
+      if (!activeSeat) {
+        activeSeat = availSeats[0] || accounts[0] || null;
+      }
+
+      const displayFhPct = activeSeat ? activeSeat.five_hour_pct : p.five_hour_pct;
+      const displayFhCd = activeSeat ? activeSeat.five_hour_countdown : p.five_hour_countdown;
+      const displayWkPct = activeSeat ? activeSeat.weekly_pct : p.weekly_pct;
+      const displayWkCd = activeSeat ? activeSeat.weekly_countdown : p.weekly_countdown;
+      const displayEff = activeSeat ? activeSeat.effective_pct : p.effective_pct;
+      const displayEligible = activeSeat ? Boolean(p.service_running) && Boolean(activeSeat.available) : Boolean(p.service_running) && avail > 0;
+      const headEligible = Boolean(p.service_running) && avail > 0;
+      const headTone = quotaTone(p.effective_pct, headEligible);
 
       const renderRow = (winLabel, pct, countdown) => {
         if (pct === null || pct === undefined) {
@@ -1445,7 +1471,7 @@
           </div>`;
         }
         const safePct = Math.max(0, Math.min(100, Number(pct)));
-        const rTone = quotaTone(safePct, eligible);
+        const rTone = quotaTone(safePct, displayEligible);
         const cdText = countdown ? `${countdown} 后重置` : "";
         return `<div class="quota-row">
           <span class="quota-win-label">${escapeHtml(winLabel)}</span>
@@ -1454,18 +1480,85 @@
         </div>`;
       };
 
+      // Inline zero-bloat seat switcher pills when >= 2 available seats (or user inspecting a non-default seat)
+      let pillsHtml = "";
+      if (availSeats.length >= 2 || (activeSeat && !activeSeat.available)) {
+        const shown = availSeats.slice(0, 3);
+        if (activeSeat && !shown.some((s) => s.label === activeSeat.label)) {
+          shown.splice(Math.min(2, shown.length), shown.length >= 3 ? 1 : 0, activeSeat);
+        }
+        const overflow = Math.max(0, availSeats.length - shown.filter((s) => s.available).length);
+        const pillItems = shown
+          .map((s) => {
+            const isActive = activeSeat && s.label === activeSeat.label;
+            const sTone = quotaTone(s.effective_pct, Boolean(p.service_running) && Boolean(s.available));
+            const pctTxt =
+              s.effective_pct !== null && s.effective_pct !== undefined ? `${Math.round(Number(s.effective_pct))}%` : "";
+            const titleTxt = `席位 ${s.label} · ${quotaSeatStatusText(s.status)}${pctTxt ? " · 有效剩余 " + pctTxt : ""}`;
+            return `<button type="button" class="quota-seat-pill" data-platform="${escapeHtml(p.platform)}" data-seat="${escapeHtml(s.label)}" data-active="${isActive ? "true" : "false"}" aria-pressed="${isActive ? "true" : "false"}" title="${escapeHtml(titleTxt)}">
+              <span class="quota-seat-dot" data-tone="${escapeHtml(sTone)}" aria-hidden="true"></span>
+              <span>${escapeHtml(s.label)}</span>${pctTxt ? `<span class="quota-seat-pct">${escapeHtml(pctTxt)}</span>` : ""}
+            </button>`;
+          })
+          .join("");
+        const moreBtn =
+          overflow > 0
+            ? `<button type="button" class="quota-seat-pill quota-seat-more" data-platform="${escapeHtml(p.platform)}" title="查看其余 ${overflow} 个可用席位">+${overflow}</button>`
+            : "";
+        pillsHtml = `<div class="quota-seat-pills" role="group" aria-label="${escapeHtml(p.label || p.platform)} 席位切换">${pillItems}${moreBtn}</div>`;
+      }
+
+      const isPopOpen = state.openQuotaPopover === p.platform;
+      const availControl =
+        accounts.length > 0
+          ? `<button type="button" class="quota-avail quota-avail-btn" data-platform="${escapeHtml(p.platform)}" aria-expanded="${isPopOpen ? "true" : "false"}" title="点击查看全部 ${total} 个席位额度与重置时间">${avail}/${total} 可用 <span class="quota-caret" aria-hidden="true">▾</span></button>`
+          : `<span class="quota-avail">${avail}/${total} 可用</span>`;
+
+      let popoverHtml = "";
+      if (isPopOpen && accounts.length > 0) {
+        const renderPopRow = (s) => {
+          const isSelected = activeSeat && s.label === activeSeat.label;
+          const sTone = quotaTone(s.effective_pct, Boolean(p.service_running) && Boolean(s.available));
+          const fhStr = s.five_hour_pct !== null && s.five_hour_pct !== undefined ? `5h ${Math.round(Number(s.five_hour_pct))}%` : "5h -";
+          const wkStr = s.weekly_pct !== null && s.weekly_pct !== undefined ? `周 ${Math.round(Number(s.weekly_pct))}%` : "周 -";
+          const resetHint = s.five_hour_countdown || s.weekly_countdown ? `${s.five_hour_countdown || s.weekly_countdown} 后重置` : quotaSeatStatusText(s.status);
+          return `<button type="button" class="quota-pop-row" data-platform="${escapeHtml(p.platform)}" data-seat="${escapeHtml(s.label)}" data-selected="${isSelected ? "true" : "false"}" data-available="${s.available ? "true" : "false"}">
+            <span class="quota-pop-left">
+              <span class="quota-seat-dot" data-tone="${escapeHtml(sTone)}" aria-hidden="true"></span>
+              <span class="quota-pop-seat">${escapeHtml(s.label)}</span>
+              <span class="quota-pop-badge" data-tone="${escapeHtml(sTone)}">${escapeHtml(quotaSeatStatusText(s.status))}</span>
+            </span>
+            <span class="quota-pop-metrics">${escapeHtml(fhStr)} · ${escapeHtml(wkStr)}</span>
+            <span class="quota-pop-reset">${escapeHtml(resetHint)}</span>
+          </button>`;
+        };
+        const availRows = availSeats.map(renderPopRow).join("");
+        const otherSection = otherSeats.length
+          ? `<div class="quota-pop-divider">其他席位 (${otherSeats.length})</div>${otherSeats.map(renderPopRow).join("")}`
+          : "";
+        popoverHtml = `<div class="quota-popover" role="dialog" aria-label="${escapeHtml(p.label || p.platform)} 席位额度列表">
+          <div class="quota-pop-head">
+            <span>${escapeHtml(p.label || p.platform)} 席位明细</span>
+            <span class="quota-pop-sub">${avail}/${total} 可用</span>
+          </div>
+          <div class="quota-pop-list">${availRows || '<div class="quota-pop-empty">暂无可用席位</div>'}${otherSection}</div>
+        </div>`;
+      }
+
       card.innerHTML = `
         <div class="quota-card-head">
           <span class="quota-platform">
-            <span class="quota-dot" data-tone="${escapeHtml(tone)}" aria-hidden="true"></span>
+            <span class="quota-dot" data-tone="${escapeHtml(headTone)}" aria-hidden="true"></span>
             <span>${escapeHtml(p.label || p.platform)}</span>
           </span>
-          <span class="quota-avail">${avail}/${total} 可用</span>
+          ${pillsHtml}
+          ${availControl}
         </div>
-        <div class="quota-bars">
-          ${renderRow("5h", p.five_hour_pct, p.five_hour_countdown)}
-          ${renderRow("周", p.weekly_pct, p.weekly_countdown)}
+        <div class="quota-bars" data-selected-seat="${escapeHtml(activeSeat ? activeSeat.label : "")}">
+          ${renderRow("5h", displayFhPct, displayFhCd)}
+          ${renderRow("周", displayWkPct, displayWkCd)}
         </div>
+        ${popoverHtml}
       `;
       frag.appendChild(card);
     }
@@ -1794,6 +1887,47 @@
     });
     el.dispatchForm.addEventListener("submit", handleDispatchRecommend);
 
+    el.quotaCards.addEventListener("click", (ev) => {
+      const target = ev.target instanceof Element ? ev.target : null;
+      if (!target) return;
+      const moreBtn = target.closest(".quota-seat-more");
+      if (moreBtn) {
+        const plat = moreBtn.dataset.platform;
+        state.openQuotaPopover = state.openQuotaPopover === plat ? null : plat;
+        renderQuotaStrip(state.quota);
+        return;
+      }
+      const pill = target.closest(".quota-seat-pill");
+      if (pill && pill.dataset.platform && pill.dataset.seat) {
+        state.selectedQuotaSeat[pill.dataset.platform] = pill.dataset.seat;
+        state.openQuotaPopover = null;
+        renderQuotaStrip(state.quota);
+        return;
+      }
+      const availBtn = target.closest(".quota-avail-btn");
+      if (availBtn && availBtn.dataset.platform) {
+        const plat = availBtn.dataset.platform;
+        state.openQuotaPopover = state.openQuotaPopover === plat ? null : plat;
+        renderQuotaStrip(state.quota);
+        return;
+      }
+      const popRow = target.closest(".quota-pop-row");
+      if (popRow && popRow.dataset.platform && popRow.dataset.seat) {
+        state.selectedQuotaSeat[popRow.dataset.platform] = popRow.dataset.seat;
+        state.openQuotaPopover = null;
+        renderQuotaStrip(state.quota);
+      }
+    });
+
+    document.addEventListener("click", (ev) => {
+      if (!state.openQuotaPopover) return;
+      const target = ev.target instanceof Element ? ev.target : null;
+      if (!target || !target.closest(".quota-card")) {
+        state.openQuotaPopover = null;
+        renderQuotaStrip(state.quota);
+      }
+    });
+
     window.addEventListener("popstate", () => {
       const params = new URLSearchParams(window.location.search);
       const room = params.get("room");
@@ -1806,7 +1940,11 @@
 
     document.addEventListener("keydown", (ev) => {
       if (ev.key === "Escape") {
-        if (!el.detailDrawer.hidden) closeDrawer();
+        if (state.openQuotaPopover) {
+          state.openQuotaPopover = null;
+          renderQuotaStrip(state.quota);
+        }
+        else if (!el.detailDrawer.hidden) closeDrawer();
         else if (!el.dispatchPanel.hidden) {
           el.dispatchPanel.hidden = true;
           el.toggleDispatchBtn.setAttribute("aria-expanded", "false");
