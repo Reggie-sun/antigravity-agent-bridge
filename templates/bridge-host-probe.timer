@@ -1,0 +1,10 @@
+[Unit]
+Description=Refresh Agent Bridge device status
+
+[Timer]
+OnStartupSec=10
+OnUnitActiveSec=90
+AccuracySec=5
+
+[Install]
+WantedBy=timers.target

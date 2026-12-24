@@ -1,0 +1,9 @@
+[Unit]
+Description=Read local CLI sign-in status from Windows and Mac
+After=antigravity-bridge.service bridge-mac-tunnel.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 %h/.local/share/antigravity-bridge/probe_hosts.py
+TimeoutStartSec=45
+UMask=0077

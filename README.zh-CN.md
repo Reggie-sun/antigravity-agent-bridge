@@ -70,21 +70,32 @@ chmod +x scripts/install-linux.sh
 
 脚本会自动创建虚拟环境、生成随机 Token（`~/.local/share/antigravity-bridge/bridge.env`，权限 `600`）、注册并启动 `systemd --user` 常驻服务（端口 `28765`），并更新 Linux 的 `~/.gemini/config/mcp_config.json`。
 
-### 2. 在 Windows 上一键接入
+### 2. 在 Windows / macOS 上一键接入
 
-从 Linux 的 `~/.local/share/antigravity-bridge/bridge.env` 取出 `BRIDGE_TOKEN`，以及 Linux 的 Tailscale IP（`tailscale ip -4`），在 Windows PowerShell 中执行：
+从 Linux 的 `~/.local/share/antigravity-bridge/bridge.env` 取出 `BRIDGE_TOKEN`，以及 Linux 的 Tailscale IP（`tailscale ip -4`）：
 
+**Windows（PowerShell）：**
 ```powershell
 git clone https://github.com/Reggie-sun/antigravity-agent-bridge.git
 cd antigravity-agent-bridge
 .\scripts\install-windows.ps1 -BridgeUrl "http://<LINUX_TAILSCALE_IP>:28765/mcp/<BRIDGE_TOKEN>"
 ```
 
+**macOS（终端）：**
+```bash
+git clone https://github.com/Reggie-sun/antigravity-agent-bridge.git
+cd antigravity-agent-bridge
+chmod +x scripts/install-macos.sh
+./scripts/install-macos.sh "http://<LINUX_TAILSCALE_IP>:28765/mcp/<BRIDGE_TOKEN>"
+# 若配合 templates/bridge-mac-tunnel.service 走 SSH 隧道，源地址改用 http://127.0.0.1:28765/mcp/<BRIDGE_TOKEN>
+```
+
 ### 3. 配置全局自动协同规则（强烈推荐）
 
-将规则模板追加到两边全局 `GEMINI.md`，让所有新开会话自动按 `<repo>:<branch>` 配对、用 `bridge_send_and_wait` 持续等待、**不再吐转述 Prompt 让你复制粘贴**：
+将规则模板追加到各机全局 `GEMINI.md`，让所有新开会话自动按 `<repo>:<branch>` 配对、用 `bridge_send_and_wait` / `bridge_watch.mjs` 持续等待、使用原子桌面锁（`bridge_lock_acquire`），**不再吐转述 Prompt 让你复制粘贴**：
 - Linux：将 [`templates/GEMINI.linux.md`](templates/GEMINI.linux.md) 追加到 `~/.gemini/GEMINI.md`
 - Windows：将 [`templates/GEMINI.windows.md`](templates/GEMINI.windows.md) 追加到 `%USERPROFILE%\.gemini\GEMINI.md`
+- macOS：将 [`templates/GEMINI.macos.md`](templates/GEMINI.macos.md) 追加到 `~/.gemini/GEMINI.md`
 
 最后在 Antigravity 界面 `... > MCP Servers` 点一次刷新（或新开会话）即可开始跨机全自动协作。
 
@@ -113,7 +124,8 @@ cd antigravity-agent-bridge
   ```dotenv
   BRIDGE_OS_PLATFORMS=linux=codex,antigravity,claude;win=codex,antigravity
   ```
-- 智能派单在为 Windows 派发任务时会自动跳过未接入的 `win-claude`（标注「该系统未接入」），而为 Linux 派发任务时正常调度 `linux-claude`。
+- 智能派单会跳过未列入目标系统的 CLI，界面标注「该系统未接入」。设置清单后，省略某个系统或配置空清单（如 `mac=`）都会禁止派单到该系统。
+- 验证 macOS 上的客户端和登录后，可加入对应项，例如 `mac=codex` 会启用 `mac-codex`。未设置清单时，Linux 和 Windows 沿用原有行为，macOS 需要显式接入。
 
 ## 常用运维命令（Linux）
 
@@ -140,3 +152,21 @@ node --check client/bridge_watch.mjs
 ## 开源协议
 
 [MIT](LICENSE)
+
+## Personal multi-host routing
+
+Windows 和 Mac 各自保留官方登录。Linux 的额度条显示这台机器的账号池。选择远端只改变房间消息的接收对象，不上传工作目录，也不会自动启动 AI。推荐后如果接收人发生变化，网页会要求重新推荐。
+
+- 三端使用 Node 22.12 或更高版本。把 `client/account_hub.mjs`、`client/local_readiness.mjs` 放在现有 `bridge_watch.mjs` 同目录。Windows 复用本机已有的 Agent Bridge MCP 配置，Mac 读取同目录权限 600 的 `client.env`。浏览器地址只含服务源和设备名。
+- Linux 启用已有 Hub 后，把 `scripts/probe_hosts.py` 放在 `~/.local/share/antigravity-bridge/`，在 `bridge.env` 设置 `BRIDGE_HOST_READINESS` 为该目录下 `hosts.json` 的绝对路径。显式设置 `BRIDGE_OS_PLATFORMS=linux=codex,antigravity,claude;win=codex,antigravity;mac=codex,antigravity`。启用动态检测而省略清单时仅保留 Linux 默认值。
+- 先确认既有 SSH 别名 `win` 和 `mac` 能非交互登录，且远端 Node 路径符合脚本。把 `templates/bridge-host-probe.service` 和同名 timer 安装到 Linux 用户 systemd 目录，执行 `systemctl --user daemon-reload`、`systemctl --user enable --now bridge-host-probe.timer` 后重启 Bridge。每 90 秒复核本机登录与 MCP 连通性。超过 180 秒、缺失或检测失败时停派，保留原有登录。探针只确认登录，无法确认远端官方剩余额度。
+- Mac 无法直接连接时，可选装 `templates/bridge-mac-tunnel.service`，在 Linux 启用此用户服务。Mac 端先确认 28765 端口空闲，启用后核实仅绑定 `127.0.0.1`，私下备份本机配置，把原 MCP 地址的源改为 `http://127.0.0.1:28765` 并保留完整认证路径。旧版分开保存的路径与凭据由新入口在进程中拼接。原版 watcher 和 stdio 代理直接使用时仍需完整路径。切回直连先还原本机配置，再停用隧道。
+- 本机验证用 `node ~/.local/share/antigravity-bridge/account_hub.mjs status`，把末尾参数换为 `recommend local 任务简介`、`recommend linux 任务简介` 或 `open` 可以分别检查本机推荐、Linux 推荐或打开控制台。任务简介会提交给 Bridge 评分。Windows 使用 `scripts/install-account-shortcut.ps1` 添加开始菜单快捷方式，Mac 可把 `templates/AI-Accounts.command` 放入用户的 Applications 并授予可执行权限。Linux 在桌面模板中填入 Node 和脚本绝对路径后安装。
+
+## Desktop and CLI availability
+
+Windows 和 Mac 的桌面 App 与 CLI 各有独立状态。新版 Mac ChatGPT 内附的 Codex CLI 也单独检测。桌面 App 的「运行中」仅表示系统发现了应用进程。Windows 反重力 App 和独立的 Antigravity IDE 分开识别。
+
+反重力 App 通过本机 Agent Bridge 全局监听接单时，探针会检查当前用户的监听记录、受管脚本绝对路径、应用进程及监听参数。Bridge 还会检查同名全局监听心跳。使用标准的 win 或 mac 身份。状态为「接单中」的桌面 App 即使没有登录独立的 agy CLI，也能作为推荐对象。该信号反映消息通路，不验证订阅或剩余额度。不会仅凭安装或运行状态推断桌面已登录。
+
+桌面与 CLI 同时可用时，反重力房间消息优先交给正在监听的桌面 App。网页派单时会复核接收者与入口类型。预览后发生变化需要重新推荐。远端探针存在采样间隔，请勿让多个客户端同时使用同一接收身份。

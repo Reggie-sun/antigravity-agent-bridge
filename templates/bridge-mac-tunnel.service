@@ -1,0 +1,12 @@
+[Unit]
+Description=Agent Bridge to the Mac loopback interface over SSH
+After=network-online.target antigravity-bridge.service
+
+[Service]
+ExecStart=/usr/bin/ssh -nNT -o BatchMode=yes -o ForwardAgent=no -o StrictHostKeyChecking=yes -o ConnectTimeout=10 -o ExitOnForwardFailure=yes -o ServerAliveInterval=20 -o ServerAliveCountMax=3 -R 127.0.0.1:28765:127.0.0.1:28765 mac
+Restart=always
+RestartSec=15
+TimeoutStopSec=5
+
+[Install]
+WantedBy=default.target

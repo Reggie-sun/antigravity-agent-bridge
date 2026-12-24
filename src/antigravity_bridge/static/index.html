@@ -145,11 +145,13 @@
 
         <!-- Compact Live Quota & Reset Strip (auto-shown when quota provider is configured) -->
         <section class="quota-strip" id="quotaStrip" aria-label="三平台实时额度与重置倒计时" hidden>
+          <div id="poolScope" class="lock-strip-hint" hidden>Linux 账号池 · 以下额度仅供 Linux 任务使用，官方桌面沿用各自的登录。</div>
           <div class="quota-cards" id="quotaCards"></div>
         </section>
 
         <!-- Collapsible Smart Dispatch Panel -->
         <section class="dispatch-panel" id="dispatchPanel" aria-label="智能派单评分器" hidden>
+          <div id="deviceStatus" class="lock-strip-hint" aria-live="polite" hidden></div>
           <form class="dispatch-form" id="dispatchForm">
             <input
               type="text"

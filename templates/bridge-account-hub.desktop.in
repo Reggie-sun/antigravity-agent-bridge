@@ -1,0 +1,8 @@
+[Desktop Entry]
+Name=AI Accounts - Agent Bridge
+Name[zh_CN]=AI 账号调度
+Type=Application
+Exec="@NODE@" "@ENTRY@" open
+Terminal=false
+Icon=network-workgroup
+Categories=Development;

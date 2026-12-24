@@ -163,6 +163,12 @@
       updateFilterTabUI();
     }
 
+    const device = params.get("device");
+    if (["win", "mac", "linux"].includes(device)) {
+      el.dispatchOsSelect.value = device;
+      el.dispatchPanel.hidden = false;
+      el.toggleDispatchBtn.setAttribute("aria-expanded", "true");
+    }
     const paramRoom = params.get("room");
     if (paramRoom) {
       state.view = "stage";
@@ -1530,6 +1536,35 @@
     return "不可用";
   }
 
+  function renderDeviceStatus(snapshot) {
+    const status = document.getElementById("deviceStatus");
+    const managed = snapshot?.pool_os === "linux";
+    document.getElementById("poolScope").hidden = !managed;
+    status.hidden = !managed;
+    if (!managed) return;
+    const target = el.dispatchOsSelect.value;
+    const local = new URLSearchParams(window.location.search).get("device");
+    const label = { linux: "Linux", mac: "Mac", win: "Windows" }[target];
+    const scope = !local ? label : local === target ? label + "（本机）" : label + "（远程）";
+    if (target === "linux") {
+      status.textContent = scope + " · 按账号池可用额度推荐。派单会写入房间，接收端需在线接单。";
+      return;
+    }
+    const states = { signed_out: "未登录", signed_in: "已登录", unknown: "未确认", missing: "未安装" };
+    const tools = { codex: "Codex", antigravity: "Antigravity", claude: "Claude" };
+    const summary = Object.entries(tools).map(([key, name]) =>
+      name + " " + (states[snapshot.host_readiness?.[target]?.[key]] || "未确认"));
+    const apps = snapshot.host_desktop?.[target];
+    const appLabels = { connected: "接单中", installed: "已安装", running: "运行中", missing: "未安装" };
+    const appState = key => appLabels[apps?.[key]] || "未确认";
+    const desktop = document.createElement("div");
+    desktop.textContent = scope + " · 桌面 App · Antigravity " + appState("antigravity") +
+      "，Codex " + appState("codex");
+    const cli = document.createElement("div");
+    cli.textContent = "CLI · " + summary.join("，") + "。选择 Linux 可使用共享池，本机文件不会自动传送。";
+    status.replaceChildren(desktop, cli);
+  }
+
   function renderQuotaStrip(snapshot) {
     if (!snapshot || !snapshot.configured || !Array.isArray(snapshot.platforms) || !snapshot.platforms.length) {
       el.quotaStrip.hidden = true;
@@ -1671,6 +1706,7 @@
     try {
       const data = await apiJson("/api/quota");
       state.quota = data;
+      renderDeviceStatus(data);
       renderQuotaStrip(data);
     } catch {
       // Keep quota strip hidden on fetch error without disrupting rooms
@@ -1683,10 +1719,10 @@
       return;
     }
     el.dispatchResult.hidden = false;
-    const defaultRoom = `${el.dispatchOsSelect.value}:${rec.task_type}`;
+    const defaultRoom = `${rec.target_os}:${rec.task_type}`;
     const candsHtml = rec.candidates
       .map((c) => {
-        const isWinner = c.platform === rec.recommended_platform;
+        const isWinner = rec.eligible && c.platform === rec.recommended_platform;
         const flags = c.flags || [];
         const unavailOnOs = flags.includes("cli_unavailable_on_os");
         const pctLabel =
@@ -1701,7 +1737,7 @@
         const scoreText = c.eligible ? Number(c.score).toFixed(2) : unavailOnOs ? "该系统未接入" : "不可用";
         return `<div class="dispatch-cand" data-winner="${isWinner}" data-eligible="${Boolean(c.eligible)}">
           <div class="dispatch-cand-top">
-            <span>${escapeHtml(c.label)} (${escapeHtml(c.sender)})</span>
+            <span>${escapeHtml(c.label)}${c.sender ? ` (${escapeHtml(c.sender)})` : ""}</span>
             <span>${escapeHtml(scoreText)}</span>
           </div>
           <span>适配 ${Math.round(c.fitness * 100)}% · 额度系数×${Number(c.health_factor).toFixed(2)} (${escapeHtml(pctLabel)}) · 重置×${Number(c.reset_bonus).toFixed(2)}</span>
@@ -1710,16 +1746,21 @@
       })
       .join("");
 
+    const winnerTitle = rec.eligible
+      ? `推荐派给：${escapeHtml(rec.recommended_label)}（<code>${escapeHtml(rec.recommended_sender)}</code> · 评分 ${Number(rec.score).toFixed(2)}）`
+      : "当前没有可派单的 Agent";
+    const sendRow = rec.eligible ? `
+      <div class="dispatch-send-row">
+        <input type="text" id="dispatchRoomInput" value="${escapeHtml(state.selectedRoom || defaultRoom)}" aria-label="目标房间名" />
+        <button type="button" class="btn-primary" id="dispatchSendBtn">派入房间</button>
+      </div>` : "";
     el.dispatchResult.innerHTML = `
       <div class="dispatch-winner-bar">
         <div class="dispatch-winner-info">
-          <span class="dispatch-winner-title">推荐派给：${escapeHtml(rec.recommended_label)}（<code>${escapeHtml(rec.recommended_sender)}</code> · 评分 ${Number(rec.score).toFixed(2)}）</span>
+          <span class="dispatch-winner-title">${winnerTitle}</span>
           <span class="dispatch-winner-reason">${escapeHtml(rec.reason || "")}</span>
         </div>
-        <div class="dispatch-send-row">
-          <input type="text" id="dispatchRoomInput" value="${escapeHtml(state.selectedRoom || defaultRoom)}" aria-label="目标房间名" />
-          <button type="button" class="btn-primary" id="dispatchSendBtn">派入房间</button>
-        </div>
+        ${sendRow}
       </div>
       <div class="dispatch-rank-grid">${candsHtml}</div>
       <span class="dispatch-feedback" id="dispatchFeedback" hidden></span>
@@ -1727,57 +1768,63 @@
 
     const sendBtn = document.getElementById("dispatchSendBtn");
     if (sendBtn) {
-      sendBtn.addEventListener("click", handleDispatchSend);
+      sendBtn.addEventListener("click", () => handleDispatchSend(rec.recommended_sender, rec.recipient_kind));
     }
+  }
+
+  function dispatchInput() {
+    return {
+      task: el.dispatchTaskInput.value.trim(),
+      task_type: el.dispatchTypeSelect.value,
+      target_os: el.dispatchOsSelect.value,
+    };
   }
 
   async function handleDispatchRecommend(ev) {
     ev.preventDefault();
-    const task = el.dispatchTaskInput.value.trim();
-    if (!task) {
+    const input = dispatchInput();
+    if (!input.task) {
       el.dispatchTaskInput.focus();
       return;
     }
+    renderDispatchResult(null);
     el.dispatchRecommendBtn.disabled = true;
+    const body = JSON.stringify(input);
     try {
       const rec = await apiJson("/api/dispatch/recommend", {
         method: "POST",
         headers: { "Content-Type": "application/json", "X-Bridge-UI": "1" },
-        body: JSON.stringify({
-          task,
-          task_type: el.dispatchTypeSelect.value,
-          target_os: el.dispatchOsSelect.value,
-        }),
+        body,
       });
-      renderDispatchResult(rec);
+      if (body === JSON.stringify(dispatchInput())) renderDispatchResult(rec);
+    } catch (err) {
+      if (body === JSON.stringify(dispatchInput())) {
+        el.dispatchResult.textContent = `推荐失败：${err.message}`;
+        el.dispatchResult.hidden = false;
+      }
     } finally {
       el.dispatchRecommendBtn.disabled = false;
     }
   }
 
-  async function handleDispatchSend() {
-    const task = el.dispatchTaskInput.value.trim();
+  async function handleDispatchSend(expectedSender, expectedKind) {
+    const input = dispatchInput();
     const roomInput = document.getElementById("dispatchRoomInput");
     const fb = document.getElementById("dispatchFeedback");
     const sendBtn = document.getElementById("dispatchSendBtn");
     const room = roomInput ? roomInput.value.trim() : "";
-    if (!task || !room) return;
+    if (el.dispatchResult.hidden || !input.task || !room) return;
     if (sendBtn) sendBtn.disabled = true;
     try {
       const res = await apiJson("/api/dispatch/send", {
         method: "POST",
         headers: { "Content-Type": "application/json", "X-Bridge-UI": "1" },
-        body: JSON.stringify({
-          task,
-          room,
-          task_type: el.dispatchTypeSelect.value,
-          target_os: el.dispatchOsSelect.value,
-        }),
+        body: JSON.stringify({ ...input, room, expected_sender: expectedSender, expected_kind: expectedKind }),
       });
       if (fb) {
         fb.hidden = false;
         fb.removeAttribute("data-state");
-        fb.textContent = `已派单到 ${res.room} #${res.seq}（推荐：${res.routing?.recommended_sender || ""}）`;
+        fb.textContent = `已写入房间 ${res.room} #${res.seq}（等待 ${res.routing?.recommended_sender || ""} 接单）`;
       }
       await fetchAll();
     } catch (err) {
@@ -1987,6 +2034,10 @@
       el.toggleDispatchBtn.setAttribute("aria-expanded", "false");
     });
     el.dispatchForm.addEventListener("submit", handleDispatchRecommend);
+    el.dispatchOsSelect.addEventListener("change", () => renderDeviceStatus(state.quota));
+    for (const input of [el.dispatchTaskInput, el.dispatchTypeSelect, el.dispatchOsSelect]) {
+      input.addEventListener("input", () => renderDispatchResult(null));
+    }
 
     el.quotaCards.addEventListener("click", (ev) => {
       const target = ev.target instanceof Element ? ev.target : null;

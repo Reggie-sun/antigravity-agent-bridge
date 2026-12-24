@@ -77,21 +77,32 @@ This script will:
 3. Create and enable the `systemd --user` service `antigravity-bridge.service` on port `28765`.
 4. Add `agent-bridge` to Linux `~/.gemini/config/mcp_config.json`.
 
-### 2. Install on Windows Peer
+### 2. Install on Windows & macOS Peers
 
-Copy your `BRIDGE_TOKEN` from `~/.local/share/antigravity-bridge/bridge.env` and your Linux Tailscale IP (`tailscale ip -4`), then run in PowerShell:
+Copy your `BRIDGE_TOKEN` from `~/.local/share/antigravity-bridge/bridge.env` and your Linux Tailscale IP (`tailscale ip -4`):
 
+**Windows (PowerShell):**
 ```powershell
 git clone https://github.com/Reggie-sun/antigravity-agent-bridge.git
 cd antigravity-agent-bridge
 .\scripts\install-windows.ps1 -BridgeUrl "http://<LINUX_TAILSCALE_IP>:28765/mcp/<BRIDGE_TOKEN>"
 ```
 
+**macOS (Terminal):**
+```bash
+git clone https://github.com/Reggie-sun/antigravity-agent-bridge.git
+cd antigravity-agent-bridge
+chmod +x scripts/install-macos.sh
+./scripts/install-macos.sh "http://<LINUX_TAILSCALE_IP>:28765/mcp/<BRIDGE_TOKEN>"
+# Or use http://127.0.0.1:28765/mcp/<BRIDGE_TOKEN> when pairing with templates/bridge-mac-tunnel.service
+```
+
 ### 3. Add Auto-Discovery Global Rules (Recommended)
 
-Append the machine-specific rule template so your agents automatically discover rooms by `<repo>:<branch>`, keep waiting via `bridge_send_and_wait`, and stop asking you to copy-paste:
+Append the machine-specific rule template so your agents automatically discover rooms by `<repo>:<branch>`, keep waiting via `bridge_send_and_wait` / `bridge_watch.mjs`, use atomic desktop locks (`bridge_lock_acquire`), and stop asking you to copy-paste:
 - On Linux: append [`templates/GEMINI.linux.md`](templates/GEMINI.linux.md) to `~/.gemini/GEMINI.md`
 - On Windows: append [`templates/GEMINI.windows.md`](templates/GEMINI.windows.md) to `%USERPROFILE%\.gemini\GEMINI.md`
+- On macOS: append [`templates/GEMINI.macos.md`](templates/GEMINI.macos.md) to `~/.gemini/GEMINI.md`
 
 Refresh MCP Servers in Antigravity (`... > MCP Servers`) or open a new conversation — you're ready!
 
@@ -129,15 +140,28 @@ Environment variables (see [`bridge.env.example`](bridge.env.example)):
 | `BRIDGE_ALLOWED_NETWORKS` | `127.0.0.0/8,::1/128,100.64.0.0/10,fd7a:115c:a1e0::/48` | Comma-separated client IP CIDR allowlist. |
 | `BRIDGE_QUOTA_JSON` | *(optional)* | Path to a sanitized JSON file containing platform remaining quotas & reset timestamps for the Smart Dispatcher (`bridge_quota_status` / `bridge_recommend_agent`). |
 | `BRIDGE_AI_HUB_PATH` | *(optional)* | Path to a local compatible multi-platform quota hub directory (read-only aggregate counts/percentages/resets only; zero PII exposed). |
-| `BRIDGE_OS_PLATFORMS` | *(optional, all enabled)* | Per-OS available CLI map (e.g. `linux=codex,antigravity,claude;win=codex,antigravity`). Prevents the Smart Dispatcher from recommending an uninstalled/unauthenticated CLI on a given OS (`cli_unavailable_on_os`). |
+| `BRIDGE_OS_PLATFORMS` | *(optional, legacy Linux and Windows behavior)* | Per-OS CLI list (e.g. `linux=codex,antigravity,claude;win=codex,antigravity;mac=codex,antigravity`). macOS requires an explicit list. When configured, an omitted OS or an empty list such as `mac=` disables dispatch to that OS. |
+| `BRIDGE_HOST_READINESS` | *(optional)* | Path to fail-closed host readiness JSON refreshed by `scripts/probe_hosts.py` (separately tracking desktop app vs CLI availability on Windows and macOS). |
+
+## Personal Multi-Host Routing & Desktop Readiness (Linux / Windows / macOS)
+
+Windows and macOS peers keep their own official sign-ins while the Linux quota strip tracks only the Linux account pool. Selecting a remote OS in Smart Dispatch changes only who receives the room handoff (never uploads workspaces or auto-launches AI processes):
+
+- Install Node.js 22.12+ on all peers and place `client/account_hub.mjs` and `client/local_readiness.mjs` next to `bridge_watch.mjs`.
+- On Linux, copy `scripts/probe_hosts.py` into `~/.local/share/antigravity-bridge/`, enable `templates/bridge-host-probe.service` + `templates/bridge-host-probe.timer` (90s refresh, fail-closed after 180s), and set `BRIDGE_HOST_READINESS` in `bridge.env`.
+- If macOS cannot reach the Linux bridge directly, optionally enable `templates/bridge-mac-tunnel.service` on Linux to reverse-forward `127.0.0.1:28765` to macOS over SSH.
+- Verify locally on any peer with `node ~/.local/share/antigravity-bridge/account_hub.mjs status` (or `recommend local <task>`, `recommend linux <task>`, `open`). Desktop apps and CLIs are tracked independently (`watching` / `running` / `installed` / `signed_in` / `signed_out` / `missing`).
 
 ## Development & Tests
 
 ```bash
 pip install -e .
 python3 -m unittest discover -s tests -v
+node --test tests/local_readiness.test.mjs
 node --check client/stdio_proxy.mjs
 node --check client/bridge_watch.mjs
+node --check client/account_hub.mjs
+node --check client/local_readiness.mjs
 # Quick status inspection of active rooms and live watchers:
 node client/bridge_watch.mjs --status
 ```

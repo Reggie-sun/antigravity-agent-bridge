@@ -13,6 +13,7 @@ import argparse
 import http.client
 import json
 import os
+import platform
 import subprocess
 import sys
 import threading
@@ -146,38 +147,43 @@ def infer_task_type(task: str, explicit_type: str = "auto") -> str:
     return "general"
 
 
-def normalize_os(target_os: str | None) -> str:
-    os_norm = str(target_os or "linux").strip().lower()
+def normalize_os(target_os: str | None) -> str | None:
+    os_norm = str(target_os or "").strip().lower()
+    if os_norm == "linux":
+        return "linux"
     if os_norm in {"win", "windows", "win32"}:
         return "win"
     if os_norm in {"mac", "macos", "darwin", "osx"}:
         return "mac"
-    return "linux"
+    return None
 
 
-def parse_os_platforms(raw: str | None) -> dict[str, set[str]]:
+def parse_os_platforms(raw: str | None) -> dict[str, set[str]] | None:
     """Parse per-OS available CLI map from ``linux=codex,antigravity,claude;win=codex,antigravity``."""
     result: dict[str, set[str]] = {}
     if not raw or not raw.strip():
-        return result
+        return None
     for chunk in raw.split(";"):
         part = chunk.strip()
         if not part or "=" not in part:
             continue
         os_key_raw, plats_raw = part.split("=", 1)
         os_key = normalize_os(os_key_raw)
+        if os_key is None:
+            continue
         allowed: set[str] = set()
         for item in plats_raw.split(","):
             mapped = HUB_ADAPTER_MAP.get(item.strip().lower())
             if mapped in PLATFORMS:
                 allowed.add(mapped)
-        if allowed:
-            result[os_key] = allowed
+        result[os_key] = allowed
     return result
 
 
-def sender_for_platform(platform: str, target_os: str = "linux") -> str:
+def sender_for_platform(platform: str, target_os: str | None = "linux") -> str | None:
     os_prefix = normalize_os(target_os)
+    if os_prefix is None:
+        return None
 
     if platform == "antigravity":
         return os_prefix
@@ -235,6 +241,9 @@ def _aggregate_hub_snapshot(platform: str, raw_snap: dict[str, Any]) -> dict[str
         eff_candidates = [p for p in (fh_pct, wk_pct) if p is not None]
         eff_pct = min(eff_candidates) if eff_candidates else None
 
+        if eff_pct == 0:
+            is_available = False
+            raw_status = "exhausted"
         norm_status = (
             "available"
             if is_available and raw_status == "available"
@@ -378,7 +387,13 @@ def recommend_agent(
     resolved_os = normalize_os(target_os)
     resolved_type = infer_task_type(task, task_type)
     fitness_map = TASK_FITNESS.get(resolved_type, TASK_FITNESS["general"])
-    allowed_on_os = (os_platforms or {}).get(resolved_os)
+    if resolved_os is None:
+        allowed_on_os = set()
+    elif os_platforms is None:
+        # Preserve the original Linux and Windows behavior for existing installs.
+        allowed_on_os = set(PLATFORMS) if resolved_os in {"linux", "win"} else set()
+    else:
+        allowed_on_os = os_platforms.get(resolved_os, set())
 
     by_platform: dict[str, dict[str, Any]] = {}
     for item in snapshots or []:
@@ -393,7 +408,7 @@ def recommend_agent(
         snap = by_platform.get(plat)
         fitness = float(fitness_map.get(plat, 0.75))
         flags: list[str] = []
-        cli_available_on_os = allowed_on_os is None or plat in allowed_on_os
+        cli_available_on_os = plat in allowed_on_os
 
         if snap is None:
             eligible = (not has_quota_data) and cli_available_on_os
@@ -422,7 +437,7 @@ def recommend_agent(
             wk_reset = snap.get("weekly_reset_at")
             eff_pct = snap.get("effective_pct")
 
-            eligible = svc_ok and avail > 0 and cli_available_on_os
+            eligible = svc_ok and avail > 0 and cli_available_on_os and (eff_pct is None or eff_pct > 0)
             if not svc_ok:
                 flags.append("service_down")
             if avail <= 0:
@@ -464,7 +479,7 @@ def recommend_agent(
             {
                 "platform": plat,
                 "label": PLATFORM_LABELS[plat],
-                "sender": sender_for_platform(plat, target_os),
+                "sender": sender_for_platform(plat, resolved_os),
                 "execution_mode": EXECUTION_MODES[plat],
                 "eligible": eligible,
                 "score": final_score,
@@ -495,18 +510,20 @@ def recommend_agent(
         reverse=True,
     )
 
-    winner = candidates[0]
+    winner = candidates[0] if candidates[0]["eligible"] else None
     type_label = TASK_TYPE_LABELS.get(resolved_type, resolved_type)
-    reason_parts = [f"{type_label}适配 {int(round(winner['fitness'] * 100))}%"]
-    if not winner["eligible"]:
-        if "cli_unavailable_on_os" in winner["flags"]:
-            reason_parts.append("当前系统未接入可用 CLI，仅作顺位参考")
+    if winner is None:
+        if resolved_os is None:
+            reason_parts = ["未识别目标系统"]
+        elif not allowed_on_os:
+            reason_parts = ["目标系统未接入可用 CLI"]
         else:
-            reason_parts.append("当前无可用账号，仅作顺位参考")
-    elif not has_quota_data:
-        reason_parts.append("未配置额度源，按任务适配优先")
+            reason_parts = ["目标系统当前无可用账号"]
     else:
-        if winner["reset_note"]:
+        reason_parts = [f"{type_label}适配 {int(round(winner['fitness'] * 100))}%"]
+        if not has_quota_data:
+            reason_parts.append("未配置额度源，按任务适配优先")
+        elif winner["reset_note"]:
             reason_parts.append(winner["reset_note"])
         elif winner["effective_pct"] is not None:
             reason_parts.append(f"有效剩余 {winner['effective_pct']:.0f}%")
@@ -516,14 +533,14 @@ def recommend_agent(
     return {
         "task_type": resolved_type,
         "task_type_label": type_label,
-        "target_os": target_os,
+        "target_os": resolved_os or target_os,
         "quota_configured": has_quota_data,
-        "recommended_platform": winner["platform"],
-        "recommended_label": winner["label"],
-        "recommended_sender": winner["sender"],
-        "execution_mode": winner["execution_mode"],
-        "eligible": winner["eligible"],
-        "score": winner["score"],
+        "recommended_platform": winner["platform"] if winner else None,
+        "recommended_label": winner["label"] if winner else None,
+        "recommended_sender": winner["sender"] if winner else None,
+        "execution_mode": winner["execution_mode"] if winner else None,
+        "eligible": winner is not None,
+        "score": winner["score"] if winner else 0.0,
         "reason": " · ".join(reason_parts),
         "candidates": candidates,
         "evaluated_at": ref_now.isoformat(timespec="milliseconds"),
@@ -540,12 +557,14 @@ class QuotaProvider:
         hub_url: str | None = None,
         json_path: str | None = None,
         os_platforms: dict[str, set[str]] | None = None,
+        readiness_path: str | None = None,
         ttl_sec: float = 60.0,
     ) -> None:
         self.hub_path = (hub_path or "").strip() or None
         self.hub_url = (hub_url or "").strip() or None
         self.json_path = (json_path or "").strip() or None
-        self.os_platforms: dict[str, set[str]] = dict(os_platforms or {})
+        self.os_platforms = dict(os_platforms) if os_platforms is not None else None
+        self.readiness_path = (readiness_path or "").strip() or None
         self.ttl_sec = max(10.0, float(ttl_sec))
         self._lock = threading.Lock()
         self._platforms: list[dict[str, Any]] = []
@@ -564,6 +583,7 @@ class QuotaProvider:
             hub_path=hub_path,
             hub_url=hub_url,
             json_path=os.environ.get("BRIDGE_QUOTA_JSON"),
+            readiness_path=os.environ.get("BRIDGE_HOST_READINESS"),
             os_platforms=parse_os_platforms(os.environ.get("BRIDGE_OS_PLATFORMS")),
             ttl_sec=float(os.environ.get("BRIDGE_QUOTA_TTL_SEC", "30")),
         )
@@ -669,7 +689,7 @@ class QuotaProvider:
         except Exception as exc:
             err = f"{type(exc).__name__}: {exc}"[:160]
         with self._lock:
-            if loaded:
+            if loaded or self.readiness_path:
                 self._platforms = loaded
             self._updated_at = datetime.now(timezone.utc).isoformat(timespec="milliseconds")
             self._updated_mono = time.monotonic()
@@ -687,7 +707,86 @@ class QuotaProvider:
         t = threading.Thread(target=self._refresh_sync, daemon=True, name="bridge-quota-refresh")
         t.start()
 
-    def get_snapshot(self, *, force: bool = False, wait_if_empty: bool = False) -> dict[str, Any]:
+    def _host_state(self, watchers: tuple[str, ...] | list[str]) -> dict[str, Any]:
+        policy = {k: sorted(v) for k, v in (self.os_platforms or {}).items()}
+        if not self.readiness_path:
+            return {"os_platforms": policy}
+        if self.os_platforms is None:
+            # Remote devices always require an explicit allowlist.
+            policy["linux"] = list(PLATFORMS)
+        # The probe writes atomically. Never accept a stale login after a host
+        # sleeps, a tunnel drops, or the probe timer stops.
+        data = {}
+        try:
+            with Path(self.readiness_path).open(encoding="utf-8") as stream:
+                age = time.time() - os.fstat(stream.fileno()).st_mtime
+                if 0 <= age <= 180:
+                    data = json.load(stream)
+        except (OSError, ValueError):
+            pass
+        hosts = {}
+        desktops = {}
+        for os_name in ("win", "mac"):
+            entry = data.get(os_name) if isinstance(data, dict) else None
+            status = {}
+            for name in PLATFORMS:
+                value = entry.get(name) if isinstance(entry, dict) else None
+                status[name] = value if value in ("signed_in", "signed_out", "missing", "unknown") else "unknown"
+            hosts[os_name] = status
+            apps = entry.get("desktop") if isinstance(entry, dict) else None
+            desktop = {}
+            for name in ("codex", "antigravity"):
+                state = apps.get(name) if isinstance(apps, dict) else None
+                if name == "antigravity" and state == "watching":
+                    state = "connected" if os_name in watchers else "running"
+                elif state not in ("installed", "running", "missing"):
+                    state = "unknown"
+                desktop[name] = state
+            desktops[os_name] = desktop
+            policy[os_name] = [
+                p for p in policy.get(os_name, [])
+                if status[p] == "signed_in" or desktop.get(p) == "connected"
+            ]
+        return {"os_platforms": policy, "host_readiness": hosts, "host_desktop": desktops, "pool_os": "linux"}
+
+    def route(self, snapshot: dict[str, Any], *, task: str, target_os: str, task_type: str = "auto") -> dict[str, Any]:
+        allowed = self.os_platforms
+        items = snapshot["platforms"]
+        local = False
+        if self.readiness_path:
+            allowed = {k: set(v) for k, v in snapshot["os_platforms"].items()}
+            local = normalize_os(target_os) in ("win", "mac")
+            if local:
+                # A successful CLI login is evidence of identity only. Linux
+                # account counts and remaining quota do not apply on this host.
+                items = []
+            else:
+                updated = _parse_iso_utc(snapshot.get("updated_at"))
+                age = (datetime.now(timezone.utc) - updated).total_seconds() if updated else None
+                if not items or snapshot.get("error") or age is None or not 0 <= age <= 180:
+                    allowed = {}
+        result = recommend_agent(task=task, task_type=task_type, target_os=target_os,
+                                 snapshots=items, os_platforms=allowed)
+        if local:
+            host = normalize_os(target_os)
+            app = snapshot["host_desktop"][host].get(result["recommended_platform"])
+            # Prefer a verified room listener when both desktop and CLI exist.
+            if result["eligible"] and app == "connected":
+                result["recipient_kind"] = "desktop"
+                result["reason"] = "Antigravity 桌面 App 正在接单 · 额度未知"
+                result["recommended_label"] = "Antigravity 桌面 App"
+            elif result["eligible"]:
+                result["recipient_kind"] = "cli"
+                result["reason"] = "目标电脑的本机 CLI 已登录 · 额度未知"
+            else:
+                result["reason"] = "目标电脑暂无可接单的桌面 App 或 CLI"
+        elif self.readiness_path and normalize_os(target_os) == "linux" and not allowed:
+            result["reason"] = "Linux 账号池暂时无法确认"
+        return result
+
+    def get_snapshot(self, *, force: bool = False, wait_if_empty: bool = False,
+                     watchers: tuple[str, ...] | list[str] = ()) -> dict[str, Any]:
+        host_state = self._host_state(watchers)
         if not self.configured:
             return {
                 "configured": False,
@@ -695,15 +794,20 @@ class QuotaProvider:
                 "updated_at": None,
                 "refreshing": False,
                 "error": None,
-                "os_platforms": {k: sorted(v) for k, v in self.os_platforms.items()},
+                **host_state,
                 "platforms": [],
             }
-        self._maybe_start_refresh(force=force)
-        if wait_if_empty:
-            with self._lock:
-                empty = not self._platforms
-            if empty:
-                self._refresh_sync()
+        with self._lock:
+            expired = self.readiness_path and time.monotonic() - self._updated_mono > 180
+            if expired:
+                self._platforms = []
+            sync = wait_if_empty and not self._platforms and not self._refreshing
+            if sync:
+                self._refreshing = True
+        if sync:
+            self._refresh_sync()
+        else:
+            self._maybe_start_refresh(force=force)
 
         now = datetime.now(timezone.utc)
         with self._lock:
@@ -747,7 +851,7 @@ class QuotaProvider:
                 "updated_at": self._updated_at,
                 "refreshing": self._refreshing,
                 "error": self._last_error,
-                "os_platforms": {k: sorted(v) for k, v in self.os_platforms.items()},
+                **host_state,
                 "platforms": items,
             }
 
@@ -762,22 +866,26 @@ def _cli_main() -> int:
     parser.add_argument("--os-platforms", default=os.environ.get("BRIDGE_OS_PLATFORMS"), help="Optional per-OS CLI allowlist.")
     parser.add_argument("--exec", dest="do_exec", action="store_true", help="Execute codex/claude locally when selected.")
     args = parser.parse_args()
+    if args.do_exec and args.target_os != normalize_os(platform.system()):
+        parser.error("--exec requires --os to match the local system")
 
     provider = QuotaProvider(
         hub_path=args.hub_path,
         json_path=args.quota_json,
+        hub_url=os.environ.get("BRIDGE_AI_HUB_URL"),
+        readiness_path=os.environ.get("BRIDGE_HOST_READINESS"),
         os_platforms=parse_os_platforms(args.os_platforms),
     )
     snap = provider.get_snapshot(wait_if_empty=True)
-    rec = recommend_agent(
-        task=args.task,
+    rec = provider.route(
+        snap, task=args.task,
         task_type=args.task_type,
         target_os=args.target_os,
-        snapshots=snap["platforms"],
-        os_platforms=provider.os_platforms,
     )
     print(json.dumps(rec, ensure_ascii=False, indent=2))
-    if args.do_exec and rec["eligible"]:
+    if args.do_exec:
+        if not rec["eligible"]:
+            return 1
         mode = rec["execution_mode"]
         if mode == "codex_exec":
             return subprocess.call(["codex", "exec", args.task])

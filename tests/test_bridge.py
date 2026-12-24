@@ -941,6 +941,48 @@ class TestHttpMcpEndpoint(unittest.TestCase):
 
 
 class TestSmartRouter(unittest.TestCase):
+    def test_os_allowlist_preserves_disabled_and_unknown_targets(self) -> None:
+        from antigravity_bridge.router import QuotaProvider, parse_os_platforms, recommend_agent
+
+        declared = parse_os_platforms("linux=codex;windows=;macs=claude")
+        self.assertEqual(declared, {"linux": {"codex"}, "win": set()})
+
+        for target, allowed in (
+            ("mac", declared),
+            ("windows", declared),
+            ("macs", declared),
+            ("linux", parse_os_platforms("linx=codex")),
+            ("mac", QuotaProvider().os_platforms),
+        ):
+            with self.subTest(target=target, allowed=allowed):
+                rec = recommend_agent(task="实现后端接口", target_os=target, os_platforms=allowed)
+                self.assertFalse(rec["eligible"])
+                self.assertIsNone(rec["recommended_sender"])
+                self.assertTrue(all("cli_unavailable_on_os" in c["flags"] for c in rec["candidates"]))
+
+        declared = parse_os_platforms("linux=codex;macOS=codex,antigravity,claude")
+        for task_type, sender in (("backend", "mac-codex"), ("frontend", "mac"), ("review", "mac-claude")):
+            with self.subTest(task_type=task_type):
+                rec = recommend_agent(task="测试", task_type=task_type, target_os="darwin", os_platforms=declared)
+                self.assertTrue(rec["eligible"])
+                self.assertEqual(rec["target_os"], "mac")
+                self.assertEqual(rec["recommended_sender"], sender)
+
+    def test_execute_cli_rejects_a_different_host_os(self) -> None:
+        from contextlib import redirect_stderr
+        from io import StringIO
+        from unittest.mock import patch
+        from antigravity_bridge.router import _cli_main
+
+        argv = ["router", "--task", "test fixture", "--os", "mac", "--os-platforms", "mac=codex", "--exec"]
+        with patch("sys.argv", argv), patch("platform.system", return_value="Linux"), patch("subprocess.call") as launch:
+            stderr = StringIO()
+            with redirect_stderr(stderr), self.assertRaises(SystemExit) as raised:
+                _cli_main()
+        self.assertEqual(raised.exception.code, 2)
+        self.assertIn("requires --os to match the local system", stderr.getvalue())
+        launch.assert_not_called()
+
     def test_infer_and_fitness_routing(self) -> None:
         from datetime import datetime, timedelta, timezone
         from antigravity_bridge.router import infer_task_type, recommend_agent
@@ -1248,6 +1290,55 @@ class TestSmartRouter(unittest.TestCase):
                     self.assertNotEqual(r_win.json()["recommended_platform"], "claude")
                     win_claude = next(c for c in r_win.json()["candidates"] if c["platform"] == "claude")
                     self.assertIn("cli_unavailable_on_os", win_claude["flags"])
+
+                    headers = {"X-Bridge-UI": "1"}
+                    task = "对 PR diff 做架构审查"
+                    for system in ("mac", "macs", ""):
+                        room = "demo:blocked"
+                        data = {"room": room, "task": task, "target_os": system}
+                        rec = client.post("/api/dispatch/recommend", headers=headers, json=data)
+                        self.assertEqual(rec.status_code, 200)
+                        self.assertIsNone(rec.json()["recommended_sender"])
+                        blocked = client.post("/api/dispatch/send", headers=headers, json=data)
+                        self.assertEqual(blocked.status_code, 409)
+                        self.assertFalse(blocked.json()["routing"]["eligible"])
+                        self.assertEqual(store.read_messages(room=room)["messages"], [])
+
+                    mcp = client.post(
+                        f"/mcp/{token}",
+                        headers={"Accept": "application/json, text/event-stream"},
+                        json={
+                            "jsonrpc": "2.0",
+                            "id": 1,
+                            "method": "tools/call",
+                            "params": {"name": "bridge_recommend_agent", "arguments": {"task": task, "target_os": "mac"}},
+                        },
+                    )
+                    self.assertEqual(mcp.status_code, 200, mcp.text)
+                    recommendation = mcp.json()["result"]["structuredContent"]
+                    self.assertFalse(recommendation["eligible"])
+                    self.assertIsNone(recommendation["recommended_sender"])
+
+                    changed = client.post(
+                        "/api/dispatch/send", headers=headers,
+                        json={"room": "demo:blocked", "task": task, "target_os": "win",
+                              "expected_sender": "win-claude"},
+                    )
+                    self.assertEqual(changed.status_code, 409)
+                    self.assertEqual(store.read_messages(room="demo:blocked")["messages"], [])
+
+                    # macOS becomes eligible through its own declared CLI.
+                    qp.os_platforms["mac"] = {"codex"}
+                    allowed = client.post(
+                        "/api/dispatch/send",
+                        headers=headers,
+                        json={"room": "demo:mac", "task": task, "target_os": "darwin"},
+                    )
+                    self.assertEqual(allowed.status_code, 200)
+                    self.assertEqual(allowed.json()["routing"]["recommended_sender"], "mac-codex")
+                    detail = store.read_messages(room="demo:mac", for_peer="mac-codex")
+                    self.assertEqual(len(detail["messages"]), 1)
+                    self.assertEqual(store.read_messages(room="demo:mac", for_peer="linux-codex")["messages"], [])
             finally:
                 store.close()
 

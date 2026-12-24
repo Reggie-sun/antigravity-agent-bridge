@@ -25,7 +25,7 @@ from starlette.requests import Request
 from starlette.responses import FileResponse, JSONResponse, RedirectResponse, StreamingResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
 
-from antigravity_bridge.router import QuotaProvider, recommend_agent
+from antigravity_bridge.router import QuotaProvider
 from antigravity_bridge.store import BridgeStore
 
 
@@ -344,9 +344,13 @@ def build_app(
     store = BridgeStore(db_path)
     quotas = quota_provider if quota_provider is not None else QuotaProvider.from_env()
     net_monitor = HostNetworkMonitor(probe=host_network_probe or probe_host_network)
+    def current_snapshot(*, force: bool = False, wait_if_empty: bool = False) -> dict[str, Any]:
+        watchers = store.get_global_watchers() if quotas.readiness_path else []
+        return quotas.get_snapshot(force=force, wait_if_empty=wait_if_empty, watchers=watchers)
+
     if quotas.configured:
         # Warm cache asynchronously on startup so the first UI load is instant.
-        quotas.get_snapshot(force=True, wait_if_empty=False)
+        current_snapshot(force=True, wait_if_empty=False)
     mcp = MCPServer(
         name="agent-bridge",
         title="Antigravity Cross-Machine Agent Bridge",
@@ -554,7 +558,7 @@ def build_app(
         ),
     )
     async def bridge_quota_status(refresh: bool = False) -> dict[str, Any]:
-        return quotas.get_snapshot(force=refresh, wait_if_empty=True)
+        return current_snapshot(force=refresh, wait_if_empty=True)
 
     @mcp.tool(
         name="bridge_recommend_agent",
@@ -570,13 +574,11 @@ def build_app(
         task_type: str = "auto",
         target_os: str = "linux",
     ) -> dict[str, Any]:
-        snap = quotas.get_snapshot(wait_if_empty=True)
-        return recommend_agent(
-            task=task,
+        snap = current_snapshot(wait_if_empty=True)
+        return quotas.route(
+            snap, task=task,
             task_type=task_type,
             target_os=target_os,
-            snapshots=snap["platforms"],
-            os_platforms=quotas.os_platforms,
         )
 
     @mcp.tool(
@@ -810,7 +812,7 @@ def build_app(
     @mcp.custom_route("/api/quota", methods=["GET"])
     async def api_quota(request: Request) -> JSONResponse:
         force = request.query_params.get("refresh") in {"1", "true", "yes"}
-        return JSONResponse(quotas.get_snapshot(force=force, wait_if_empty=False), headers={"Cache-Control": "no-store"})
+        return JSONResponse(current_snapshot(force=force, wait_if_empty=False), headers={"Cache-Control": "no-store"})
 
     @mcp.custom_route("/api/dispatch/recommend", methods=["POST"])
     async def api_dispatch_recommend(request: Request) -> JSONResponse:
@@ -824,14 +826,12 @@ def build_app(
         if not task:
             return JSONResponse({"error": "task description is required"}, status_code=400)
         task_type = str(payload.get("task_type") or "auto").strip()
-        target_os = str(payload.get("target_os") or "linux").strip()
-        snap = quotas.get_snapshot(wait_if_empty=False)
-        rec = recommend_agent(
-            task=task,
+        target_os = str(payload.get("target_os", "linux")).strip()
+        snap = current_snapshot(wait_if_empty=False)
+        rec = quotas.route(
+            snap, task=task,
             task_type=task_type,
             target_os=target_os,
-            snapshots=snap["platforms"],
-            os_platforms=quotas.os_platforms,
         )
         return JSONResponse(rec, headers={"Cache-Control": "no-store"})
 
@@ -848,15 +848,22 @@ def build_app(
         if not task or not room:
             return JSONResponse({"error": "room and task are required"}, status_code=400)
         task_type = str(payload.get("task_type") or "auto").strip()
-        target_os = str(payload.get("target_os") or "linux").strip()
-        snap = quotas.get_snapshot(wait_if_empty=False)
-        rec = recommend_agent(
-            task=task,
+        target_os = str(payload.get("target_os", "linux")).strip()
+        snap = current_snapshot(wait_if_empty=False)
+        rec = quotas.route(
+            snap, task=task,
             task_type=task_type,
             target_os=target_os,
-            snapshots=snap["platforms"],
-            os_platforms=quotas.os_platforms,
         )
+        if ((payload.get("expected_sender") and rec["recommended_sender"] != payload["expected_sender"])
+                or (payload.get("expected_kind") and rec.get("recipient_kind") != payload["expected_kind"])):
+            return JSONResponse({"error": "接收端状态已变，请重新推荐"}, status_code=409)
+        if not rec["eligible"]:
+            return JSONResponse(
+                {"error": rec["reason"], "routing": rec},
+                status_code=409,
+                headers={"Cache-Control": "no-store"},
+            )
         body = (
             f"[智能派单 → `{rec['recommended_sender']}` | {rec['task_type_label']}]\n"
             f"任务：{task}\n"
@@ -869,14 +876,17 @@ def build_app(
                 body=body,
                 kind="handoff",
                 task=task[:120],
-                meta={"routing": {
-                    "platform": rec["recommended_platform"],
-                    "sender": rec["recommended_sender"],
-                    "task_type": rec["task_type"],
-                    "execution_mode": rec["execution_mode"],
-                    "score": rec["score"],
-                    "reason": rec["reason"],
-                }},
+                meta={
+                    "mentions": [rec["recommended_sender"]],
+                    "routing": {
+                        "platform": rec["recommended_platform"],
+                        "sender": rec["recommended_sender"],
+                        "task_type": rec["task_type"],
+                        "execution_mode": rec["execution_mode"],
+                        "score": rec["score"],
+                        "reason": rec["reason"],
+                    },
+                },
             )
         except ValueError as exc:
             return JSONResponse({"error": str(exc)}, status_code=400)
