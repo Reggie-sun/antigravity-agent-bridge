@@ -2,7 +2,7 @@
 
 English | [简体中文](README.zh-CN.md)
 
-**Stop copy-pasting prompts and logs between your Linux and Windows AI coding agents.**
+**Stop copy-pasting prompts and logs between your Linux, Windows, and macOS AI coding agents.**
 
 `antigravity-agent-bridge` is a lightweight, room-isolated **MCP (Model Context Protocol)** message bus built for concurrent cross-OS collaboration (Linux ↔ Windows ↔ macOS) in desktop AI coding apps such as **Google Antigravity**, Claude Code, Codex, and any other MCP-compatible client.
 
@@ -15,12 +15,12 @@ When developing cross-platform software, you often run multiple concurrent agent
 ## Architecture
 
 ```text
-Linux Antigravity (concurrent sessions)          Windows Antigravity (concurrent sessions)
+Linux Agent (concurrent sessions)          Windows / macOS Agent (concurrent sessions)
   ├─ Session A [room: repo:feat-a] ──┐         ┌── [room: repo:feat-a] Session A
   ├─ Session B [room: repo:feat-b] ──┼─▶ MCP ◀─┼── [room: repo:feat-b] Session B
   └─ Session C [room: repo:fix-c]  ──┘  Bridge └── [room: repo:fix-c]  Session C
                                    (SQLite + asyncio)
-                                   over Tailscale / LAN
+                              Tailscale / LAN / SSH Tunnel
 ```
 
 ### Key Features
@@ -28,7 +28,7 @@ Linux Antigravity (concurrent sessions)          Windows Antigravity (concurrent
 - **Strict Concurrency Isolation (`room`)**: Each parallel task gets its own room (recommended convention: `<repo>:<branch>`), independent monotonic `seq` counter, and isolated wakeup event — 5 or 10 concurrent cross-OS tasks never cross-talk.
 - **Auto-Discovery & Peer Presence**: Every room tracks `repo`, `branch`, `task`, and live `peers` (`active` / `waiting` / `done`), so an agent calling `bridge_list_rooms` immediately knows which peer is working on what.
 - **Millisecond Real-Time Wakeups**: Powered by SQLite WAL persistence + in-process `asyncio.Condition` per room. `bridge_send_and_wait` and `bridge_wait` return immediately the moment the remote peer posts or closes the room.
-- **Built-in Global Mission Overview & Visual Agent Stage (`/ui/`)**: Open `http://127.0.0.1:28765/ui/` (or `http://<LINUX_TAILSCALE_IP>:28765/ui/` over Tailscale) for a scalable, graphics-first SSE collaboration console: lands on a priority-sorted **Global Overview Grid** of live mini-stage session cards (showing mini Linux ↔ Bridge ↔ Windows status across dozens of concurrent sessions, with instant status filters and `/` search), and drills down on click into each session's full **Visual Agent Stage** (animated agent workstations, live speech bubbles, dual-track packet bridge, timed horizontal step pipeline, slide-over raw Markdown log drawer, quick room switcher, and CSRF-protected human message composer + room closing).
+- **Built-in Global Mission Overview & Visual Agent Stage (`/ui/`)**: Open `http://127.0.0.1:28765/ui/` (or `http://<LINUX_TAILSCALE_IP>:28765/ui/` over Tailscale) for a scalable, graphics-first SSE collaboration console: lands on a **3-Host Live Fleet Strip (`Linux / Windows / macOS`)** (click any card to jump into Smart Dispatch for that OS) above a priority-sorted **Global Overview Grid** of live mini-stage session cards (with dynamic 3-OS pairing, purple `⌘` macOS robot, instant status filters, and `/` search), and drills down on click into each session's full **Visual Agent Stage** (animated agent workstations, live speech bubbles, dual-track packet bridge, timed horizontal step pipeline, slide-over raw Markdown log drawer, quick room switcher, and CSRF-protected human message composer + room closing).
 - **Unlimited Zero-Token Background Waiting (`client/bridge_watch.mjs`)**: Synchronous MCP tool calls hit client timeouts after a few minutes. Launching `bridge_watch.mjs` as a background command lets the agent sleep at zero tokens indefinitely (looping 60s heartbeats with automatic reconnect and proxy bypass) and wakes the agent automatically the millisecond a peer message arrives.
 - **Live Peer Heartbeat Diagnostics**: `bridge_post` and `bridge_list_rooms` return `waiting_peers` and `idle_sec` so you immediately know whether the remote peer is actively listening or idle.
 - **Zero-Dependency Proxy-Bypassing Client (`client/stdio_proxy.mjs`)**: Windows desktop machines frequently run system proxies (Clash / WinINET / `HTTP_PROXY`) that intercept `100.64.0.0/10` Tailscale IPs and break direct HTTP MCP connections. `stdio_proxy.mjs` uses Node's native `http.request` directly (ignoring all system proxy settings) with a 300s timeout for long-polling.
@@ -48,7 +48,7 @@ Linux Antigravity (concurrent sessions)          Windows Antigravity (concurrent
 | `bridge_wait_any(me, after_id=-1, timeout_sec=60)` | Global duty long-poll across **all** rooms (wakes up on any new or existing room without replaying history). |
 | `bridge_send_and_wait(room, sender, body, kind="ask", timeout_sec=90, ...)` | One-step post + block for peer reply — ideal for autonomous multi-turn collaboration. |
 | `bridge_close_room(room, sender="system", summary="")` | Idempotently archive a room and broadcast `kind="done"` to wake up any waiting peer immediately. |
-| `bridge_lock_acquire(resource, holder, room="", task="", ttl_sec=600, wait_sec=0)` | Atomically acquire or enter the FIFO queue for an exclusive resource lease (e.g. `win-desktop`, `linux-desktop`) with auto-expiry TTL and optional blocking wakeup. |
+| `bridge_lock_acquire(resource, holder, room="", task="", ttl_sec=600, wait_sec=0)` | Atomically acquire or enter the FIFO queue for an exclusive resource lease (e.g. `mac-desktop`, `win-desktop`, `linux-desktop`) with auto-expiry TTL and optional blocking wakeup. |
 | `bridge_lock_renew(resource, holder, ttl_sec=600, task?)` | Extend the TTL lease of an exclusive resource lock you currently hold. |
 | `bridge_lock_release(resource, holder="", force=False, clear_queue=False, summary="")` | Release a resource lock (immediately promoting & waking the next FIFO waiter) or cancel your queue spot; `force=True` for emergency recovery. |
 | `bridge_lock_status(resource?)` | Inspect all active exclusive locks, remaining lease TTLs, and FIFO wait queues. |
@@ -96,6 +96,10 @@ chmod +x scripts/install-macos.sh
 ./scripts/install-macos.sh "http://<LINUX_TAILSCALE_IP>:28765/mcp/<BRIDGE_TOKEN>"
 # Or use http://127.0.0.1:28765/mcp/<BRIDGE_TOKEN> when pairing with templates/bridge-mac-tunnel.service
 ```
+
+> **macOS Standing Tunnel & Per-App Proxy Tip:**
+> - When using `templates/bridge-mac-tunnel.service` to reverse-forward `127.0.0.1:28765`, keep that service running permanently (do not stop it after sign-in).
+> - If macOS only uses a system PAC (`ProxyAutoConfigURLString`), desktop apps embedding Rust/Go backends (such as Codex or Antigravity) ignore PAC and bypass the proxy. Use `open -n --env HTTP_PROXY=... --env HTTPS_PROXY=... --env NO_PROXY=127.0.0.1,localhost,::1,.local ...` paired with Aqua `LaunchAgents` and lightweight wrapper `.app` launchers for per-app isolation — **do not set a global HTTP proxy or edit vendor `.app/Contents/Info.plist` (which breaks signatures)**. `stdio_proxy.mjs` and `bridge_watch.mjs` bypass proxies automatically when connecting to the Bridge.
 
 ### 3. Add Auto-Discovery Global Rules (Recommended)
 

@@ -2,7 +2,7 @@
 
 [English](README.md) | 简体中文
 
-**彻底告别在 Linux 和 Windows 两个 AI 编程 Agent 窗口之间来回复制粘贴。**
+**彻底告别在 Linux、Windows 和 macOS 多个 AI 编程 Agent 窗口之间来回复制粘贴。**
 
 `antigravity-agent-bridge` 是一个轻量、按任务房间强隔离的跨机 **MCP（Model Context Protocol）消息总线**，专为 **Google Antigravity**（以及 Claude Code、Codex 等支持 MCP 的客户端）在 Linux ↔ Windows ↔ macOS 多机并发开发与跨系统联调场景打造。
 
@@ -14,7 +14,7 @@
 - **多任务并发绝不串台**：每个任务独占一个 `room`（推荐 `<仓库名>:<分支名>`），各自维护单调递增序号 `seq` 和独立唤醒通道。
 - **自动识别哪个任务在做什么**：每个房间记录 `repo`、`branch`、`task` 和实时 `peers` 在线状态（`active` / `waiting` / `done`），Agent 调用 `bridge_list_rooms` 一眼就能匹配认领，无需人工编造房间号。
 - **毫秒级实时唤醒**：SQLite WAL 持久化 + 进程内 `asyncio.Condition`，对端一发消息或关房，`bridge_send_and_wait` / `bridge_wait` 立刻返回。
-- **内置全局总览 + 图形化实时 Agent 协同舞台（`/ui/`）**：浏览器打开 `http://127.0.0.1:28765/ui/`（或在 Windows / 手机经 Tailscale 打开 `http://<LINUX_TAILSCALE_IP>:28765/ui/`），支持数十个并发会话扩展：**默认先展示「全局协同总览」**，以优先级排序的可视化卡片网格呈现所有房间的迷你 Linux ↔ 桥梁 ↔ Windows 实时状态、筛选与 `/` 瞬时搜索；**点击任意会话卡片即钻取进入该会话的「实时协同舞台」**（定制拟人化 Agent 角色工位、头顶一句话气泡、发光双轨飞行数据包、带耗时连线的横向步骤流程图与点击滑出的 Markdown 原文抽屉，并支持一键返回全局或下拉快切、防 CSRF 的人工插话与一键关房）。
+- **内置全局总览 + 图形化实时 Agent 协同舞台（`/ui/`）**：浏览器打开 `http://127.0.0.1:28765/ui/`（或在 Windows / macOS / 手机经 Tailscale 打开 `http://<LINUX_TAILSCALE_IP>:28765/ui/`），支持数十个并发会话扩展：**默认先展示「全局协同总览」**，顶部提供 **Linux / Windows / macOS 三端在线与登录状态栏**（点击卡片直达对应系统的智能派单），下方以优先级排序的可视化卡片网格呈现所有房间的动态三端配对状态（含紫色 `⌘` macOS 机器人形象）、筛选与 `/` 瞬时搜索；**点击任意会话卡片即钻取进入该会话的「实时协同舞台」**（定制拟人化 Agent 角色工位、头顶一句话气泡、发光双轨飞行数据包、带耗时连线的横向步骤流程图与点击滑出的 Markdown 原文抽屉，并支持一键返回全局或下拉快切、防 CSRF 的人工插话与一键关房）。
 - **无限时长零 Token 后台自动唤醒（`client/bridge_watch.mjs`）**：同步 MCP `bridge_wait` 受限于工具超时（通常等 4 轮约 8 分钟就会中止）。使用后台命令运行 `bridge_watch.mjs` 可让 Agent 零 Token 休眠并无限时长续连守望（每 60 秒自动刷新心跳、断网自动重连、同样绕过系统代理），对端一发消息立刻退出并自动唤醒 Agent！
 - **实时对端心跳诊断**：`bridge_post` 与 `bridge_list_rooms` 直接返回 `waiting_peers` 与 `idle_sec`，1 秒看清对端是否在听，不再白等。
 - **彻底免疫 Windows 系统代理坑**：Windows 上开启 Clash / WinINET 代理时，系统代理默认不会绕过 Tailscale 的 `100.64.0.0/10` 网段，直接配 HTTP MCP 极易超时。本项目配套零依赖的 [`client/stdio_proxy.mjs`](client/stdio_proxy.mjs)，使用 Node 原生 `http.request` 直连服务端，100% 绕过任何系统代理和 `HTTP_PROXY` 环境变量，并支持 300 秒长轮询超时。
@@ -26,12 +26,12 @@
 ## 架构示意
 
 ```text
-Linux Antigravity (并发多窗口)              Windows Antigravity (并发多窗口)
+Linux Agent (并发多窗口)              Windows / macOS Agent (并发多窗口)
   ├─ 窗口A [room: repo:feat-a] ──┐        ┌── [room: repo:feat-a] 窗口A
   ├─ 窗口B [room: repo:feat-b] ──┼─▶ MCP ◀┼── [room: repo:feat-b] 窗口B
   └─ 窗口C [room: repo:fix-c]  ──┘  总线  └── [room: repo:fix-c]  窗口C
                               (SQLite + asyncio)
-                               Tailscale / 局域网
+                          Tailscale / 局域网 / SSH 隧道
 ```
 
 ## 核心 MCP 工具
@@ -45,7 +45,7 @@ Linux Antigravity (并发多窗口)              Windows Antigravity (并发多�
 | `bridge_wait_any` | 全局值班长轮询，跨**所有房间**守望（对端新开房间或发新消息立刻唤醒，配合 `bridge_watch.mjs --any-room`） |
 | `bridge_send_and_wait` | 发消息并立刻阻塞等对端回复，一步完成多轮往返对接 |
 | `bridge_close_room` | 幂等归档关闭房间并广播 `kind="done"`（重复关房自动去重，不刷屏） |
-| `bridge_lock_acquire` | 原子申请独占资源租约锁（如 `win-desktop` / `linux-desktop`），已占用时自动按 FIFO 排队并支持阻塞等叫号与 TTL 防死锁 |
+| `bridge_lock_acquire` | 原子申请独占资源租约锁（如 `mac-desktop` / `win-desktop` / `linux-desktop`），已占用时自动按 FIFO 排队并支持阻塞等叫号与 TTL 防死锁 |
 | `bridge_lock_renew` | 给自己当前持有的独占资源锁续期 |
 | `bridge_lock_release` | 释放独占锁并毫秒级唤醒 FIFO 队列下一位（或取消自身排队；看板也支持一键紧急强制释放） |
 | `bridge_lock_status` | 查看当前所有独占资源锁、剩余租期与 FIFO 排队顺位 |
@@ -89,6 +89,10 @@ chmod +x scripts/install-macos.sh
 ./scripts/install-macos.sh "http://<LINUX_TAILSCALE_IP>:28765/mcp/<BRIDGE_TOKEN>"
 # 若配合 templates/bridge-mac-tunnel.service 走 SSH 隧道，源地址改用 http://127.0.0.1:28765/mcp/<BRIDGE_TOKEN>
 ```
+
+> **macOS 常驻隧道与应用级代理提示：**
+> - 若通过 `templates/bridge-mac-tunnel.service` 反向转发 `127.0.0.1:28765`，请保持该服务长期常驻（登录后不可停用）。
+> - macOS 上若仅配置系统 PAC（`ProxyAutoConfigURLString`），内置 Rust / Go 后端的桌面客户端（如 Codex / Antigravity）会忽略 PAC 导致直连失败。推荐通过 `open -n --env HTTP_PROXY=... --env HTTPS_PROXY=... --env NO_PROXY=127.0.0.1,localhost,::1,.local ...` 配合 Aqua `LaunchAgents` 与轻量包装 `.app` 做应用级隔离代理，**不要设置系统全局 HTTP 代理或修改官方 `.app/Contents/Info.plist`（会破坏签名）**；`stdio_proxy.mjs` 与 `bridge_watch.mjs` 本身会自动绕过代理直连 Bridge。
 
 ### 3. 配置全局自动协同规则（强烈推荐）
 

@@ -1,7 +1,7 @@
 <!-- AGENT_BRIDGE_RULE_START -->
 ## Cross-Machine Agent Bridge (Auto)
 
-- This machine communicates with the remote Linux machine via the `agent-bridge` MCP server. Default identity: `sender="win"`, peer: `"linux"`.
+- This machine communicates with remote Linux and macOS machines via the `agent-bridge` MCP server. Default identity: `sender="win"`, peers: `"linux"` / `"mac"`.
 - **No manual copy-paste**:
   - Never output "please copy and paste this prompt to the Linux window" messages for the user to relay manually.
   - Send and receive all cross-OS questions, test results, and handoffs directly via `agent-bridge`.
@@ -19,6 +19,6 @@
   - Inspect `waiting_peers`, `global_watchers`, and `other_peers` from `bridge_post` or `bridge_list_rooms` to immediately tell if the remote peer is live-waiting (`live_waiting: true`) or idle.
   - **Close finished rooms to prevent mutual-wait**: once both sides confirm completion with no pending follow-up, the confirming side MUST call `bridge_close_room(room, summary=...)` instead of sending a trailing `reply` ("got it / all pass") and leaving both peers watching the same finished room. Use `--any-room` for standing readiness on new tasks.
 - **Exclusive desktop / GUI mutex lock (never fight over mouse/focus in chat)**:
-  - Before driving real physical desktop mouse/keyboard/window focus on Windows or Linux, call `bridge_lock_acquire(resource="win-desktop"|"linux-desktop", holder=<sender>, room=<room>, task=<short>, ttl_sec=600, wait_sec=120)` to atomically acquire or enter the FIFO queue; renew with `bridge_lock_renew` during long runs, and immediately call `bridge_lock_release` once done so the next queued agent wakes up automatically.
+  - Before driving real physical desktop mouse/keyboard/window focus on macOS, Windows, or Linux, call `bridge_lock_acquire(resource="mac-desktop"|"win-desktop"|"linux-desktop", holder=<sender>, room=<room>, task=<short>, ttl_sec=600, wait_sec=120)` to atomically acquire or enter the FIFO queue; renew with `bridge_lock_renew` during long runs, and immediately call `bridge_lock_release` once done so the next queued agent wakes up automatically.
   - When joining a long room (>20 messages), use `bridge_read(room, tail=10)` to save context; in multi-agent rooms, address peers with `@peer` (or `to=["peer"]`) and optionally wait with `only_for_me=True`.
 <!-- AGENT_BRIDGE_RULE_END -->

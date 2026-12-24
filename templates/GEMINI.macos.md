@@ -21,4 +21,5 @@
 - **Exclusive desktop / GUI mutex lock (never fight over mouse/focus in chat)**:
   - Before driving real physical desktop mouse/keyboard/window focus on macOS, Windows, or Linux, call `bridge_lock_acquire(resource="mac-desktop"|"win-desktop"|"linux-desktop", holder=<sender>, room=<room>, task=<short>, ttl_sec=600, wait_sec=120)` to atomically acquire or enter the FIFO queue; renew with `bridge_lock_renew` during long runs, and immediately call `bridge_lock_release` once done so the next queued agent wakes up automatically.
   - When joining a long room (>20 messages), use `bridge_read(room, tail=10)` to save context; in multi-agent rooms, address peers with `@peer` (or `to=["peer"]`) and optionally wait with `only_for_me=True`.
+- **Standing tunnel & per-app proxy hygiene**: Keep the SSH reverse bridge tunnel (`127.0.0.1:28765`) running permanently. If macOS uses a system PAC, desktop apps embedding Rust/Go backends ignore PAC; inject isolated per-app proxy env vars via `open -n --env ...` / Aqua `LaunchAgents` / wrapper `.app` launchers — never set a global HTTP proxy or edit vendor `.app/Contents/Info.plist`.
 <!-- AGENT_BRIDGE_RULE_END -->
