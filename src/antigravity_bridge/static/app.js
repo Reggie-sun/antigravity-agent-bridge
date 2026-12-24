@@ -53,6 +53,8 @@
     toggleDispatchBtn: document.getElementById("toggleDispatchBtn"),
     lockStrip: document.getElementById("lockStrip"),
     lockCards: document.getElementById("lockCards"),
+    hostFleetStrip: document.getElementById("hostFleetStrip"),
+    hostFleetCards: document.getElementById("hostFleetCards"),
     quotaStrip: document.getElementById("quotaStrip"),
     quotaCards: document.getElementById("quotaCards"),
     dispatchPanel: document.getElementById("dispatchPanel"),
@@ -93,12 +95,14 @@
     bubbleLinuxText: document.getElementById("bubbleLinuxText"),
     bubbleLinuxBadges: document.getElementById("bubbleLinuxBadges"),
     avatarLinux: document.getElementById("avatarLinux"),
+    osChipLeft: document.getElementById("osChipLeft"),
     stateLabelLinux: document.getElementById("stateLabelLinux"),
     subLinux: document.getElementById("subLinux"),
     stationWin: document.getElementById("stationWin"),
     bubbleWinText: document.getElementById("bubbleWinText"),
     bubbleWinBadges: document.getElementById("bubbleWinBadges"),
     avatarWin: document.getElementById("avatarWin"),
+    osChipRight: document.getElementById("osChipRight"),
     stateLabelWin: document.getElementById("stateLabelWin"),
     subWin: document.getElementById("subWin"),
     bridgeSvgWrap: document.getElementById("bridgeSvgWrap"),
@@ -241,12 +245,126 @@
       .replace(/'/g, "&#39;");
   }
 
+  const OS_META = {
+    linux: {
+      key: "linux",
+      role: "linux",
+      cssOs: "linux",
+      label: "Linux",
+      agentTitle: "Linux Agent",
+      short: "LNX",
+      fgVar: "var(--linux-fg)",
+      bgVar: "var(--linux-bg)",
+    },
+    windows: {
+      key: "windows",
+      role: "win",
+      cssOs: "win",
+      label: "Windows",
+      agentTitle: "Windows Agent",
+      short: "WIN",
+      fgVar: "var(--win-fg)",
+      bgVar: "var(--win-bg)",
+    },
+    macos: {
+      key: "macos",
+      role: "mac",
+      cssOs: "mac",
+      label: "macOS",
+      agentTitle: "macOS Agent",
+      short: "MAC",
+      fgVar: "var(--mac-fg)",
+      bgVar: "var(--mac-bg)",
+    },
+  };
+
+  function getOsMeta(osOrRole) {
+    if (osOrRole === "macos" || osOrRole === "mac") return OS_META.macos;
+    if (osOrRole === "windows" || osOrRole === "win") return OS_META.windows;
+    return OS_META.linux;
+  }
+
   function inferRole(sender) {
     const low = String(sender || "").toLowerCase();
     if (low.startsWith("linux")) return "linux";
     if (low.startsWith("win")) return "win";
+    if (low.startsWith("mac") || low.startsWith("darwin")) return "mac";
     if (low === "user" || low === "human") return "user";
     return "other";
+  }
+
+  function findGlobalWatcherForRole(globalWatchers, roleKey) {
+    if (!Array.isArray(globalWatchers)) return null;
+    for (const gw of globalWatchers) {
+      if (inferRole(gw) === roleKey) return gw;
+    }
+    return null;
+  }
+
+  function collectRoomMentions(roomOrDetail) {
+    const set = new Set();
+    const addToken = (tok) => {
+      const low = String(tok || "").trim().replace(/^@/, "").toLowerCase();
+      if (low) set.add(low);
+    };
+    if (Array.isArray(roomOrDetail?.last_mentions)) {
+      roomOrDetail.last_mentions.forEach(addToken);
+    }
+    const msgs = Array.isArray(roomOrDetail?.messages) ? roomOrDetail.messages : [];
+    const mentionRe = /(?:^|[\s(`"'\[，。；：])@([A-Za-z0-9][A-Za-z0-9._-]{0,63})/g;
+    for (const m of msgs) {
+      if (Array.isArray(m?.meta?.mentions)) {
+        m.meta.mentions.forEach(addToken);
+      }
+      const matches = String(m?.body || "").match(mentionRe);
+      if (matches) matches.forEach((raw) => addToken(raw.slice(raw.indexOf("@") + 1)));
+    }
+    const previewMatches = String(roomOrDetail?.last_preview || "").match(mentionRe);
+    if (previewMatches) previewMatches.forEach((raw) => addToken(raw.slice(raw.indexOf("@") + 1)));
+    return set;
+  }
+
+  function resolveRoomOsPair(roomOrDetail) {
+    const peers = Array.isArray(roomOrDetail?.peers) ? roomOrDetail.peers : [];
+    const msgs = Array.isArray(roomOrDetail?.messages) ? roomOrDetail.messages : [];
+    const mentions = collectRoomMentions(roomOrDetail);
+
+    const hasPeerOs = (osKey) => peers.some((p) => p && p.os === osKey);
+    const hasSenderRole = (role) => {
+      if (roomOrDetail?.last_sender && inferRole(roomOrDetail.last_sender) === role) return true;
+      return msgs.some((m) => inferRole(m?.sender) === role);
+    };
+    const hasMentionPrefix = (prefixes) => {
+      for (const m of mentions) {
+        if (prefixes.some((pre) => m === pre || m.startsWith(pre + "-") || m.startsWith(pre + "_"))) {
+          return true;
+        }
+      }
+      return false;
+    };
+
+    const hintText = `${roomOrDetail?.room || ""} ${roomOrDetail?.branch || ""} ${roomOrDetail?.task || ""}`;
+    const macHint = /\b(macos|darwin)\b|mac-arm64|mac\s*mini/i.test(hintText);
+
+    const hasLinux = hasPeerOs("linux") || hasSenderRole("linux") || hasMentionPrefix(["linux"]);
+    const hasWin = hasPeerOs("windows") || hasSenderRole("win") || hasMentionPrefix(["win", "windows"]);
+    const hasMac =
+      hasPeerOs("macos") ||
+      hasSenderRole("mac") ||
+      hasMentionPrefix(["mac", "macos", "darwin"]) ||
+      macHint;
+
+    if (hasMac && hasWin && !hasLinux) return ["macos", "windows"];
+    if (hasMac && !hasWin) return ["linux", "macos"];
+    if (hasMac && hasLinux && hasWin) {
+      const macActive = hasPeerOs("macos") || hasSenderRole("mac") || hasMentionPrefix(["mac", "macos", "darwin"]);
+      const winActive = hasPeerOs("windows") || hasSenderRole("win") || hasMentionPrefix(["win", "windows"]);
+      if (macActive && !winActive) return ["linux", "macos"];
+      const lastMentions = Array.isArray(roomOrDetail?.last_mentions) ? roomOrDetail.last_mentions : [];
+      if (lastMentions.some((m) => /^(mac|macos|darwin)([_-]|$)/i.test(String(m)))) return ["linux", "macos"];
+      if (roomOrDetail?.last_sender && inferRole(roomOrDetail.last_sender) === "mac") return ["linux", "macos"];
+    }
+    return ["linux", "windows"];
   }
 
   function formatRelativeSec(sec) {
@@ -343,9 +461,11 @@
 
   // Bespoke Layered SVG Agent Character + Workstation Illustration
   function renderAgentCharacterSvg(osKey, charState) {
-    const isLinux = osKey === "linux";
-    const accent = isLinux ? "var(--linux-fg)" : "var(--win-fg)";
-    const tintBg = isLinux ? "var(--linux-bg)" : "var(--win-bg)";
+    const meta = getOsMeta(osKey);
+    const accent = meta.fgVar;
+    const tintBg = meta.bgVar;
+    const isLinux = meta.key === "linux";
+    const isMac = meta.key === "macos";
     const stateColor =
       charState === "blocked"
         ? "var(--danger-fg)"
@@ -420,12 +540,20 @@
     // Chest OS Emblem
     const chestEmblem = isLinux
       ? `<path d="M70 74l4 3.5-4 3.5M77 81h6" stroke="${accent}" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" fill="none" />`
-      : `<g fill="${accent}">
-           <rect x="70" y="72.5" width="5" height="4.2" rx="0.8" />
-           <rect x="77" y="72.5" width="5" height="4.2" rx="0.8" />
-           <rect x="70" y="78.2" width="5" height="4.2" rx="0.8" />
-           <rect x="77" y="78.2" width="5" height="4.2" rx="0.8" />
-         </g>`;
+      : isMac
+        ? `<g stroke="${accent}" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" fill="none">
+             <rect x="73.2" y="74.7" width="5.6" height="5.6" rx="0.8" />
+             <circle cx="71.6" cy="73.1" r="2.1" />
+             <circle cx="80.4" cy="73.1" r="2.1" />
+             <circle cx="71.6" cy="81.9" r="2.1" />
+             <circle cx="80.4" cy="81.9" r="2.1" />
+           </g>`
+        : `<g fill="${accent}">
+             <rect x="70" y="72.5" width="5" height="4.2" rx="0.8" />
+             <rect x="77" y="72.5" width="5" height="4.2" rx="0.8" />
+             <rect x="70" y="78.2" width="5" height="4.2" rx="0.8" />
+             <rect x="77" y="78.2" width="5" height="4.2" rx="0.8" />
+           </g>`;
 
     // Workstation monitor screen content
     const screenContent =
@@ -473,7 +601,9 @@
   }
 
   // Animated Dual-Track SVG Bridge with Moving Packet
-  function renderBridgeSvg(detail) {
+  function renderBridgeSvg(detail, leftKey = "linux", rightKey = "windows") {
+    const leftMeta = getOsMeta(leftKey);
+    const rightMeta = getOsMeta(rightKey);
     const msgs = detail.messages || [];
     const last = msgs[msgs.length - 1] || null;
     const lastRole = last ? inferRole(last.sender) : "other";
@@ -489,10 +619,10 @@
             ? "var(--border-strong)"
             : "var(--accent-primary)";
 
-    const topActive = isOpen && (lastRole === "linux" || lastRole === "user");
-    const botActive = isOpen && lastRole === "win";
-    const topStroke = topActive ? "var(--linux-fg)" : "var(--border-subtle)";
-    const botStroke = botActive ? "var(--win-fg)" : "var(--border-subtle)";
+    const topActive = isOpen && (lastRole === leftMeta.role || lastRole === "user");
+    const botActive = isOpen && lastRole === rightMeta.role;
+    const topStroke = topActive ? leftMeta.fgVar : "var(--border-subtle)";
+    const botStroke = botActive ? rightMeta.fgVar : "var(--border-subtle)";
 
     const avgLabel =
       detail.avg_turn_sec !== null && detail.avg_turn_sec !== undefined
@@ -500,29 +630,29 @@
         : "实时";
 
     const topPacket = topActive
-      ? `<circle r="5" fill="var(--linux-fg)">
+      ? `<circle r="5" fill="${leftMeta.fgVar}">
            <animateMotion dur="2.1s" repeatCount="indefinite" path="M 16 54 Q 150 12 284 54" />
          </circle>`
       : "";
 
     const botPacket = botActive
-      ? `<circle r="5" fill="var(--win-fg)">
+      ? `<circle r="5" fill="${rightMeta.fgVar}">
            <animateMotion dur="2.1s" repeatCount="indefinite" path="M 284 96 Q 150 138 16 96" />
          </circle>`
       : "";
 
     return `
       <svg viewBox="0 0 300 150" fill="none" xmlns="http://www.w3.org/2000/svg">
-        <!-- Upper Track: Linux -> Windows -->
+        <!-- Upper Track: Left -> Right -->
         <path d="M 16 54 Q 150 12 284 54" stroke="${topStroke}" stroke-width="${topActive ? 2.4 : 1.5}" class="${topActive ? "track-active-r" : ""}" fill="none" />
         <path d="M 275 47 L 285 54 L 274 58" stroke="${topStroke}" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none" />
-        <text x="150" y="23" text-anchor="middle" fill="var(--fg-muted)" font-family="var(--font-mono)" font-size="10">Linux → Windows</text>
+        <text x="150" y="23" text-anchor="middle" fill="var(--fg-muted)" font-family="var(--font-mono)" font-size="10">${escapeHtml(leftMeta.label)} → ${escapeHtml(rightMeta.label)}</text>
         ${topPacket}
 
-        <!-- Lower Track: Windows -> Linux -->
+        <!-- Lower Track: Right -> Left -->
         <path d="M 284 96 Q 150 138 16 96" stroke="${botStroke}" stroke-width="${botActive ? 2.4 : 1.5}" class="${botActive ? "track-active-l" : ""}" fill="none" />
         <path d="M 25 103 L 15 96 L 26 92" stroke="${botStroke}" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none" />
-        <text x="150" y="138" text-anchor="middle" fill="var(--fg-muted)" font-family="var(--font-mono)" font-size="10">Windows → Linux</text>
+        <text x="150" y="138" text-anchor="middle" fill="var(--fg-muted)" font-family="var(--font-mono)" font-size="10">${escapeHtml(rightMeta.label)} → ${escapeHtml(leftMeta.label)}</text>
         ${botPacket}
 
         <!-- Center Bridge Hub -->
@@ -577,9 +707,10 @@
   }
 
   function resolveAgentState(osKey, detail) {
-    const peers = (detail.peers || []).filter((p) => p.os === osKey);
+    const meta = getOsMeta(osKey);
+    const peers = (detail.peers || []).filter((p) => p.os === meta.key);
     const msgs = detail.messages || [];
-    const lastOwnMsg = [...msgs].reverse().find((m) => inferRole(m.sender) === (osKey === "windows" ? "win" : "linux"));
+    const lastOwnMsg = [...msgs].reverse().find((m) => inferRole(m.sender) === meta.role);
     const lastGlobalMsg = msgs[msgs.length - 1] || null;
     const peer = peers.find((p) => p.live_waiting) || peers[0] || null;
 
@@ -604,7 +735,8 @@
     }
 
     const globalWatchers = Array.isArray(detail.global_watchers) ? detail.global_watchers : [];
-    const peerGlobalWatching = peer && globalWatchers.includes(peer.peer);
+    const roleGlobalWatcher = findGlobalWatcherForRole(globalWatchers, meta.role);
+    const peerGlobalWatching = (peer && globalWatchers.includes(peer.peer)) || (!peer && Boolean(roleGlobalWatcher));
 
     if (peer && peer.live_waiting) {
       return {
@@ -624,21 +756,22 @@
         : EXPECTS_REPLY_KINDS.has(lastGlobalMsg?.kind || "");
     const otherSentLatest = Boolean(
       lastGlobalMsg &&
-        inferRole(lastGlobalMsg.sender) !== (osKey === "windows" ? "win" : "linux") &&
+        inferRole(lastGlobalMsg.sender) !== meta.role &&
         expectsReply
     );
 
     if (peerGlobalWatching) {
+      const watcherName = peer ? peer.peer : roleGlobalWatcher;
       return {
         charState: "waiting",
-        label: `全局守望 · ${formatRelativeSec(peer.idle_sec)}`,
+        label: peer ? `全局守望 · ${formatRelativeSec(peer.idle_sec)}` : "全局守望",
         bubble: otherSentLatest
           ? `待读取 #${lastGlobalMsg.seq}：${lastGlobalMsg.summary?.headline || ""}`
           : lastOwnMsg
             ? `已发 #${lastOwnMsg.seq}：${lastOwnMsg.summary?.headline || ""}`
             : "已开启 --any-room 全局零 Token 守望…",
         badges: (otherSentLatest ? lastGlobalMsg?.summary?.badges : lastOwnMsg?.summary?.badges) || [],
-        sub: `${peer.peer} · --any-room 守望中`,
+        sub: `${watcherName} · --any-room 守望中`,
       };
     }
 
@@ -684,7 +817,7 @@
       const otherTookOver =
         Boolean(detail.last_takeover) &&
         lastGlobalMsg &&
-        inferRole(lastGlobalMsg.sender) !== (osKey === "windows" ? "win" : "linux");
+        inferRole(lastGlobalMsg.sender) !== meta.role;
       return {
         charState: "offline",
         label: peer ? `休眠 · ${formatRelativeSec(peer.idle_sec)}` : "休眠",
@@ -740,6 +873,7 @@
       el.tailscaleAlertBanner.hidden = !isHostTailscaleOffline();
     }
     renderLockStrip(ov.locks || []);
+    if (state.quota) renderHostFleetStrip(state.quota);
   }
 
   function renderLockStrip(locks) {
@@ -914,31 +1048,49 @@
       }
     }
 
-    // Render Linux & Windows Visual Workstations
-    const linuxState = resolveAgentState("linux", d);
-    el.stationLinux.setAttribute("data-state", linuxState.charState);
-    el.bubbleLinuxText.textContent = linuxState.bubble;
-    el.bubbleLinuxBadges.innerHTML = renderBadgesHtml(linuxState.badges, 3);
-    el.avatarLinux.innerHTML = renderAgentCharacterSvg("linux", linuxState.charState);
-    el.stateLabelLinux.textContent = linuxState.label;
-    el.subLinux.textContent = linuxState.sub;
+    // Render dynamic OS pair Visual Workstations
+    const [leftOs, rightOs] = resolveRoomOsPair(d);
+    const leftMeta = getOsMeta(leftOs);
+    const rightMeta = getOsMeta(rightOs);
 
-    const winState = resolveAgentState("windows", d);
-    el.stationWin.setAttribute("data-state", winState.charState);
-    el.bubbleWinText.textContent = winState.bubble;
-    el.bubbleWinBadges.innerHTML = renderBadgesHtml(winState.badges, 3);
-    el.avatarWin.innerHTML = renderAgentCharacterSvg("win", winState.charState);
-    el.stateLabelWin.textContent = winState.label;
-    el.subWin.textContent = winState.sub;
+    const leftState = resolveAgentState(leftOs, d);
+    el.stationLinux.setAttribute("data-os", leftMeta.cssOs);
+    el.stationLinux.setAttribute("data-state", leftState.charState);
+    if (el.osChipLeft) {
+      el.osChipLeft.setAttribute("data-role", leftMeta.role);
+      el.osChipLeft.textContent = leftMeta.agentTitle;
+    }
+    el.bubbleLinuxText.textContent = leftState.bubble;
+    el.bubbleLinuxBadges.innerHTML = renderBadgesHtml(leftState.badges, 3);
+    el.avatarLinux.innerHTML = renderAgentCharacterSvg(leftOs, leftState.charState);
+    el.stateLabelLinux.textContent = leftState.label;
+    el.subLinux.textContent = leftState.sub;
+
+    const rightState = resolveAgentState(rightOs, d);
+    el.stationWin.setAttribute("data-os", rightMeta.cssOs);
+    el.stationWin.setAttribute("data-state", rightState.charState);
+    if (el.osChipRight) {
+      el.osChipRight.setAttribute("data-role", rightMeta.role);
+      el.osChipRight.textContent = rightMeta.agentTitle;
+    }
+    el.bubbleWinText.textContent = rightState.bubble;
+    el.bubbleWinBadges.innerHTML = renderBadgesHtml(rightState.badges, 3);
+    el.avatarWin.innerHTML = renderAgentCharacterSvg(rightOs, rightState.charState);
+    el.stateLabelWin.textContent = rightState.label;
+    el.subWin.textContent = rightState.sub;
 
     // Render Animated Bridge Center
-    el.bridgeSvgWrap.innerHTML = renderBridgeSvg(d);
+    el.bridgeSvgWrap.innerHTML = renderBridgeSvg(d, leftOs, rightOs);
     const msgs = d.messages || [];
     const last = msgs[msgs.length - 1] || null;
     if (last) {
       const role = inferRole(last.sender);
       const dir =
-        role === "linux" ? "Linux → Win" : role === "win" ? "Win → Linux" : `${last.sender} → All`;
+        role === leftMeta.role
+          ? `${leftMeta.label} → ${rightMeta.label}`
+          : role === rightMeta.role
+            ? `${rightMeta.label} → ${leftMeta.label}`
+            : `${last.sender} → All`;
       el.handoffDir.textContent = `#${last.seq} ${dir}`;
       el.handoffDir.setAttribute("data-role", role);
       el.handoffText.textContent = last.summary?.headline || last.body.slice(0, 44);
@@ -975,7 +1127,8 @@
 
       const role = inferRole(m.sender);
       const act = actionMeta(m.summary?.action || "sync");
-      const initials = role === "linux" ? "LNX" : role === "win" ? "WIN" : role === "user" ? "USR" : "AGT";
+      const initials =
+        role === "linux" ? "LNX" : role === "win" ? "WIN" : role === "mac" ? "MAC" : role === "user" ? "USR" : "AGT";
       const node = document.createElement("button");
       node.type = "button";
       node.className = "flow-node";
@@ -1046,17 +1199,16 @@
   }
 
   function resolveCardAgentState(osKey, room) {
-    const roleKey = osKey === "windows" ? "win" : "linux";
-    const peers = (room.peers || []).filter((p) => p.os === osKey);
+    const meta = getOsMeta(osKey);
+    const roleKey = meta.role;
+    const peers = (room.peers || []).filter((p) => p.os === meta.key);
     const peer = peers.find((p) => p.live_waiting) || peers[0] || null;
     const lastRole = room.last_sender ? inferRole(room.last_sender) : null;
     const joined = peers.length > 0;
     const peerLabel = !joined
-      ? osKey === "windows"
-        ? "Windows"
-        : "Linux"
+      ? meta.label
       : peers.length > 1
-        ? `${osKey === "windows" ? "win" : "linux"} · ${peers.length} 节点`
+        ? `${meta.role} · ${peers.length} 节点`
         : peer.peer;
 
     if (room.status === "closed") {
@@ -1080,7 +1232,8 @@
     const globalWatchers = Array.isArray(state.overview?.global_watchers)
       ? state.overview.global_watchers
       : [];
-    const peerGlobalWatching = peer && globalWatchers.includes(peer.peer);
+    const roleGlobalWatcher = findGlobalWatcherForRole(globalWatchers, roleKey);
+    const peerGlobalWatching = (peer && globalWatchers.includes(peer.peer)) || (!peer && Boolean(roleGlobalWatcher));
 
     if (peer && peer.live_waiting) {
       return {
@@ -1101,7 +1254,7 @@
       return {
         joined: true,
         charState: "waiting",
-        peerLabel,
+        peerLabel: peer ? peerLabel : roleGlobalWatcher,
         stateText: "全局守望",
       };
     }
@@ -1158,9 +1311,11 @@
   }
 
   function renderMiniAgentSvg(osKey, charState) {
-    const isLinux = osKey === "linux";
-    const accent = isLinux ? "var(--linux-fg)" : "var(--win-fg)";
-    const tintBg = isLinux ? "var(--linux-bg)" : "var(--win-bg)";
+    const meta = getOsMeta(osKey);
+    const isLinux = meta.key === "linux";
+    const isMac = meta.key === "macos";
+    const accent = meta.fgVar;
+    const tintBg = meta.bgVar;
     const stroke =
       charState === "blocked"
         ? "var(--danger-fg)"
@@ -1199,7 +1354,15 @@
 
     const chest = isLinux
       ? `<path d="M22 36l2.5 2-2.5 2M26 40h3.5" stroke="${accent}" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" fill="none" />`
-      : `<g fill="${accent}"><rect x="21.5" y="35.5" width="3" height="2.4" rx="0.5"/><rect x="25.5" y="35.5" width="3" height="2.4" rx="0.5"/><rect x="21.5" y="38.8" width="3" height="2.4" rx="0.5"/><rect x="25.5" y="38.8" width="3" height="2.4" rx="0.5"/></g>`;
+      : isMac
+        ? `<g stroke="${accent}" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round" fill="none">
+             <rect x="23.4" y="36.4" width="3.2" height="3.2" rx="0.5" />
+             <circle cx="22.4" cy="35.4" r="1.2" />
+             <circle cx="27.6" cy="35.4" r="1.2" />
+             <circle cx="22.4" cy="40.6" r="1.2" />
+             <circle cx="27.6" cy="40.6" r="1.2" />
+           </g>`
+        : `<g fill="${accent}"><rect x="21.5" y="35.5" width="3" height="2.4" rx="0.5"/><rect x="25.5" y="35.5" width="3" height="2.4" rx="0.5"/><rect x="21.5" y="38.8" width="3" height="2.4" rx="0.5"/><rect x="25.5" y="38.8" width="3" height="2.4" rx="0.5"/></g>`;
 
     return `
       <svg viewBox="0 0 50 44" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
@@ -1215,14 +1378,16 @@
     `;
   }
 
-  function renderMiniBridgeSvg(room) {
+  function renderMiniBridgeSvg(room, leftKey = "linux", rightKey = "windows") {
+    const leftMeta = getOsMeta(leftKey);
+    const rightMeta = getOsMeta(rightKey);
     const lastRole = room.last_sender ? inferRole(room.last_sender) : null;
     const isLive = room.status === "open";
     const sev = room.health?.severity || "muted";
-    const toRight = lastRole === "linux";
-    const toLeft = lastRole === "win";
-    const topStroke = toRight ? "var(--linux-fg)" : "var(--border-strong)";
-    const botStroke = toLeft ? "var(--win-fg)" : "var(--border-strong)";
+    const toRight = lastRole === leftMeta.role;
+    const toLeft = lastRole === rightMeta.role;
+    const topStroke = toRight ? leftMeta.fgVar : "var(--border-strong)";
+    const botStroke = toLeft ? rightMeta.fgVar : "var(--border-strong)";
     const hubStroke =
       sev === "danger"
         ? "var(--danger-fg)"
@@ -1259,8 +1424,11 @@
     const hasColon = r.room.includes(":");
     const repoPart = r.repo || (hasColon ? r.room.split(":")[0] : "bridge-room");
     const branchPart = hasColon ? r.room.split(":").slice(1).join(":") : r.room;
-    const lAgent = resolveCardAgentState("linux", r);
-    const wAgent = resolveCardAgentState("windows", r);
+    const [leftOs, rightOs] = resolveRoomOsPair(r);
+    const leftMeta = getOsMeta(leftOs);
+    const rightMeta = getOsMeta(rightOs);
+    const lAgent = resolveCardAgentState(leftOs, r);
+    const rAgent = resolveCardAgentState(rightOs, r);
     const lastSummary = r.last_summary || { action: "sync", headline: r.task || "等待首条消息", badges: [] };
     const act = actionMeta(lastSummary.action || "sync");
     const steps = r.recent_steps || [];
@@ -1279,8 +1447,8 @@
       })
       .join("");
 
-    const lPeers = (r.peers || []).filter((p) => p.os === "linux").map((p) => p.peer);
-    const wPeers = (r.peers || []).filter((p) => p.os === "windows").map((p) => p.peer);
+    const lPeers = (r.peers || []).filter((p) => p.os === leftMeta.key).map((p) => p.peer);
+    const rPeers = (r.peers || []).filter((p) => p.os === rightMeta.key).map((p) => p.peer);
 
     btn.innerHTML = `
       <div class="card-head">
@@ -1296,21 +1464,21 @@
       </div>
 
       <div class="card-diorama">
-        <div class="mini-agent" data-os="linux" data-joined="${lAgent.joined}" data-state="${escapeHtml(lAgent.charState)}" title="${escapeHtml(lPeers.join(", "))}">
-          <div class="card-mini-avatar">${renderMiniAgentSvg("linux", lAgent.charState)}</div>
+        <div class="mini-agent" data-os="${escapeHtml(leftMeta.cssOs)}" data-joined="${lAgent.joined}" data-state="${escapeHtml(lAgent.charState)}" title="${escapeHtml(lPeers.join(", "))}">
+          <div class="card-mini-avatar">${renderMiniAgentSvg(leftOs, lAgent.charState)}</div>
           <span class="mini-peer-name">${escapeHtml(lAgent.peerLabel)}</span>
           <span class="mini-agent-state">${escapeHtml(lAgent.stateText)}</span>
         </div>
 
         <div class="mini-bridge">
-          ${renderMiniBridgeSvg(r)}
+          ${renderMiniBridgeSvg(r, leftOs, rightOs)}
           <span class="mini-bridge-meta">${escapeHtml(avgLabel)}</span>
         </div>
 
-        <div class="mini-agent" data-os="win" data-joined="${wAgent.joined}" data-state="${escapeHtml(wAgent.charState)}" title="${escapeHtml(wPeers.join(", "))}">
-          <div class="card-mini-avatar">${renderMiniAgentSvg("win", wAgent.charState)}</div>
-          <span class="mini-peer-name">${escapeHtml(wAgent.peerLabel)}</span>
-          <span class="mini-agent-state">${escapeHtml(wAgent.stateText)}</span>
+        <div class="mini-agent" data-os="${escapeHtml(rightMeta.cssOs)}" data-joined="${rAgent.joined}" data-state="${escapeHtml(rAgent.charState)}" title="${escapeHtml(rPeers.join(", "))}">
+          <div class="card-mini-avatar">${renderMiniAgentSvg(rightOs, rAgent.charState)}</div>
+          <span class="mini-peer-name">${escapeHtml(rAgent.peerLabel)}</span>
+          <span class="mini-agent-state">${escapeHtml(rAgent.stateText)}</span>
         </div>
       </div>
 
@@ -1702,10 +1870,106 @@
     el.quotaCards.appendChild(frag);
   }
 
+  function renderHostFleetStrip(snapshot) {
+    if (!el.hostFleetStrip || !el.hostFleetCards) return;
+    const managed = snapshot?.pool_os === "linux" || Boolean(snapshot?.host_desktop || snapshot?.host_readiness);
+    if (!managed) {
+      el.hostFleetStrip.hidden = true;
+      el.hostFleetCards.innerHTML = "";
+      return;
+    }
+    el.hostFleetStrip.hidden = false;
+    const gw = Array.isArray(state.overview?.global_watchers) ? state.overview.global_watchers : [];
+    const cliLabels = { signed_in: "已登录", signed_out: "未登录", unknown: "未确认", missing: "未装" };
+    const appLabels = { connected: "接单中", running: "运行中", installed: "已装", missing: "未装" };
+
+    const hosts = [
+      { key: "linux", os: "linux", label: "Linux" },
+      { key: "win", os: "win", label: "Windows" },
+      { key: "mac", os: "mac", label: "macOS" },
+    ];
+
+    const frag = document.createDocumentFragment();
+    for (const h of hosts) {
+      const card = document.createElement("button");
+      card.type = "button";
+      card.className = "host-card";
+      card.dataset.os = h.os;
+      card.setAttribute("aria-label", `选择 ${h.label} 智能派单`);
+
+      const watcher = findGlobalWatcherForRole(gw, h.key);
+      let badgeText = "待确认";
+      let badgeTone = "muted";
+      let metaLine = "";
+
+      if (h.key === "linux") {
+        const plats = Array.isArray(snapshot?.platforms) ? snapshot.platforms : [];
+        const parts = plats.map((p) => `${p.label || p.platform} ${Number(p.available_accounts || 0)}/${Number(p.total_accounts || 0)}`);
+        if (watcher) {
+          badgeText = "在线守望";
+          badgeTone = "ok";
+        } else if (plats.some((p) => Number(p.available_accounts || 0) > 0)) {
+          badgeText = "账号池就绪";
+          badgeTone = "info";
+        } else {
+          badgeText = "待就绪";
+          badgeTone = "warn";
+        }
+        metaLine = parts.length ? `共享池 · ${parts.join(" · ")}` : "共享池运行中";
+      } else {
+        const desktop = snapshot?.host_desktop?.[h.key] || {};
+        const readiness = snapshot?.host_readiness?.[h.key] || {};
+        const agyApp = desktop.antigravity;
+        const codexApp = desktop.codex;
+        if (watcher || agyApp === "connected") {
+          badgeText = watcher ? "全局守望" : "接单中";
+          badgeTone = "ok";
+        } else if (agyApp === "running" || codexApp === "running") {
+          badgeText = readiness.codex === "signed_in" ? "待接单" : "待登录/接单";
+          badgeTone = "warn";
+        } else {
+          badgeText = "未连接";
+          badgeTone = "muted";
+        }
+        const appPart = `App: AGY ${appLabels[agyApp] || "未确认"} · Codex ${appLabels[codexApp] || "未确认"}`;
+        const cliParts = [];
+        for (const [ck, cname] of [["codex", "Codex"], ["antigravity", "AGY"], ["claude", "Claude"]]) {
+          if (readiness[ck] !== undefined) cliParts.push(`${cname} ${cliLabels[readiness[ck]] || "未确认"}`);
+        }
+        metaLine = cliParts.length ? `${appPart} ｜ CLI: ${cliParts.join(" · ")}` : appPart;
+      }
+
+      card.innerHTML = `
+        <div class="host-card-head">
+          <span class="host-name-wrap">
+            <span class="host-os-dot" data-os="${escapeHtml(h.os)}" aria-hidden="true"></span>
+            <span>${escapeHtml(h.label)}</span>
+          </span>
+          <span class="host-badge" data-tone="${escapeHtml(badgeTone)}">${escapeHtml(badgeText)}</span>
+        </div>
+        <div class="host-card-meta">${escapeHtml(metaLine)}</div>
+      `;
+
+      card.addEventListener("click", () => {
+        el.dispatchPanel.hidden = false;
+        el.toggleDispatchBtn.setAttribute("aria-expanded", "true");
+        el.dispatchOsSelect.value = h.key;
+        renderDeviceStatus(state.quota);
+        renderDispatchResult(null);
+        el.dispatchTaskInput.focus();
+      });
+      frag.appendChild(card);
+    }
+
+    el.hostFleetCards.innerHTML = "";
+    el.hostFleetCards.appendChild(frag);
+  }
+
   async function fetchQuota() {
     try {
       const data = await apiJson("/api/quota");
       state.quota = data;
+      renderHostFleetStrip(data);
       renderDeviceStatus(data);
       renderQuotaStrip(data);
     } catch {

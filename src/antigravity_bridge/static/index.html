@@ -143,6 +143,11 @@
           <div class="lock-cards" id="lockCards"></div>
         </section>
 
+        <!-- Live 3-Host Fleet Readiness Strip (Linux / Windows / macOS) -->
+        <section class="host-fleet-strip" id="hostFleetStrip" aria-label="三端在线与登录状态" hidden>
+          <div class="host-fleet-cards" id="hostFleetCards"></div>
+        </section>
+
         <!-- Compact Live Quota & Reset Strip (auto-shown when quota provider is configured) -->
         <section class="quota-strip" id="quotaStrip" aria-label="三平台实时额度与重置倒计时" hidden>
           <div id="poolScope" class="lock-strip-hint" hidden>Linux 账号池 · 以下额度仅供 Linux 任务使用，官方桌面沿用各自的登录。</div>
@@ -241,6 +246,7 @@
             <option value="user" selected>user（人工）</option>
             <option value="linux">linux</option>
             <option value="win">win</option>
+            <option value="mac">mac</option>
           </select>
           <select id="composerKind" aria-label="消息类型">
             <option value="msg" selected>msg</option>
@@ -282,7 +288,7 @@
               </div>
               <div class="avatar-stage" id="avatarLinux" aria-hidden="true"></div>
               <div class="station-footer">
-                <span class="os-chip" data-role="linux">Linux Agent</span>
+                <span class="os-chip" id="osChipLeft" data-role="linux">Linux Agent</span>
                 <span class="station-state-label" id="stateLabelLinux">离线</span>
               </div>
               <div class="station-sub" id="subLinux">-</div>
@@ -306,7 +312,7 @@
               </div>
               <div class="avatar-stage" id="avatarWin" aria-hidden="true"></div>
               <div class="station-footer">
-                <span class="os-chip" data-role="win">Windows Agent</span>
+                <span class="os-chip" id="osChipRight" data-role="win">Windows Agent</span>
                 <span class="station-state-label" id="stateLabelWin">离线</span>
               </div>
               <div class="station-sub" id="subWin">-</div>

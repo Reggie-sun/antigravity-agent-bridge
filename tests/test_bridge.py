@@ -842,7 +842,7 @@ class TestHttpMcpEndpoint(unittest.TestCase):
                     r_html = client.get("/ui/")
                     self.assertEqual(r_html.status_code, 200)
                     self.assertNotIn(token, r_html.text)
-                    for marker in ("overviewView", "missionSections", "backToOverviewBtn", "quickRoomSelect", "stageView", "tailscaleAlertBanner"):
+                    for marker in ("overviewView", "missionSections", "backToOverviewBtn", "quickRoomSelect", "stageView", "tailscaleAlertBanner", "hostFleetStrip", "osChipRight", '<option value="mac">mac</option>'):
                         self.assertIn(marker, r_html.text)
                     self.assertEqual(client.get("/ui/app.css").status_code, 200)
                     self.assertEqual(client.get("/ui/app.js").status_code, 200)
@@ -927,6 +927,26 @@ class TestHttpMcpEndpoint(unittest.TestCase):
                         summarize_message("MpCmdRun 检出误报阻塞发版（RESULT=FAIL）", "reply")["action"],
                         "alert",
                     )
+
+                    # macOS @mention room exposes last_mentions in overview & detail
+                    r_mac = client.post(
+                        "/api/room/messages",
+                        headers={"X-Bridge-UI": "1"},
+                        json={
+                            "room": "demo-app:feat/macos-arm64",
+                            "sender": "linux",
+                            "kind": "ask",
+                            "body": "@mac Please run arm64 smoke check",
+                        },
+                    )
+                    self.assertEqual(r_mac.status_code, 200, r_mac.text)
+                    r_ov_mac = client.get("/api/overview?status=all")
+                    mac_rooms = [r for r in r_ov_mac.json()["rooms"] if r["room"] == "demo-app:feat/macos-arm64"]
+                    self.assertEqual(len(mac_rooms), 1)
+                    self.assertEqual(mac_rooms[0]["last_mentions"], ["mac"])
+                    r_mac_detail = client.get("/api/room?name=demo-app:feat/macos-arm64")
+                    self.assertEqual(r_mac_detail.status_code, 200)
+                    self.assertEqual(r_mac_detail.json()["last_mentions"], ["mac"])
 
                     # Close room via UI API
                     r_close = client.post(
