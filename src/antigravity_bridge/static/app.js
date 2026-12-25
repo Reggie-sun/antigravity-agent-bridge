@@ -324,10 +324,28 @@
     return set;
   }
 
+  function extractLeadingMentions(text) {
+    const m = String(text || "").match(/^\s*(?:[>*\-•`]\s*)*((?:@[A-Za-z0-9][A-Za-z0-9._-]{0,63}[\s,，、:：;；]*)+)/);
+    if (!m) return [];
+    const out = [];
+    for (const tok of m[1].matchAll(/@([A-Za-z0-9][A-Za-z0-9._-]{0,63})/g)) {
+      const low = tok[1].trim().toLowerCase();
+      if (low && !out.includes(low)) out.push(low);
+    }
+    return out;
+  }
+
   function resolveRoomOsPair(roomOrDetail) {
     const peers = Array.isArray(roomOrDetail?.peers) ? roomOrDetail.peers : [];
     const msgs = Array.isArray(roomOrDetail?.messages) ? roomOrDetail.messages : [];
     const mentions = collectRoomMentions(roomOrDetail);
+    const latestText = msgs.length ? msgs[msgs.length - 1]?.body || "" : roomOrDetail?.last_preview || "";
+    const leadingMentions = extractLeadingMentions(latestText);
+    const leadingMac = leadingMentions.some((m) => /^(mac|macos|darwin)([_-]|$)/i.test(m));
+    const leadingWin = leadingMentions.some((m) => /^(win|windows)([_-]|$)/i.test(m));
+
+    if (leadingMac && !leadingWin) return ["linux", "macos"];
+    if (leadingWin && !leadingMac) return ["linux", "windows"];
 
     const hasPeerOs = (osKey) => peers.some((p) => p && p.os === osKey);
     const hasSenderRole = (role) => {

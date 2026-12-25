@@ -463,6 +463,69 @@ class TestBridgeStoreConcurrency(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(detail2["last_expects_reply"])
         self.assertTrue(detail2["last_takeover"])
 
+    async def test_three_os_target_health_and_prose_mention_isolation(self) -> None:
+        from datetime import datetime, timedelta, timezone
+
+        now = datetime.now(timezone.utc)
+        ts = lambda sec_ago: (now - timedelta(seconds=sec_ago)).isoformat(timespec="milliseconds")
+
+        # Only win is watching globally across all rooms
+        self.store._touch_peer_sync(room="__any__", peer="win", state="waiting", create_room=False)
+
+        # 1) linux asks @mac with @win/@linux mentioned later in prose -> win must NOT satisfy @mac room health
+        await self.store.post_message(
+            room="demo-app:mac-parity-sync",
+            sender="linux",
+            kind="ask",
+            body="@mac Please verify macOS build.\nNote: ignore @win/@linux alerts.",
+            task="Verify macOS parity build",
+        )
+        with self.store._lock:
+            self.store._conn.execute(
+                "UPDATE messages SET created_at=? WHERE room='demo-app:mac-parity-sync' AND seq=1",
+                (ts(240),),
+            )
+            self.store._conn.commit()
+        ov1 = self.store.get_dashboard_overview(status="open")
+        r1 = next(r for r in ov1["rooms"] if r["room"] == "demo-app:mac-parity-sync")
+        self.assertEqual(r1["health"]["code"], "peer_idle")
+        self.assertEqual(r1["health"]["severity"], "warn")
+        self.assertEqual(r1["health"]["label"], "对端未在监听")
+
+        # 2) Once mac joins global watchers, detail shows ONLY mac (not win)
+        self.store._touch_peer_sync(room="__any__", peer="mac", state="waiting", create_room=False)
+        ov2 = self.store.get_dashboard_overview(status="open")
+        r2 = next(r for r in ov2["rooms"] if r["room"] == "demo-app:mac-parity-sync")
+        self.assertEqual(r2["health"]["code"], "flowing")
+        self.assertEqual(r2["health"]["severity"], "ok")
+        self.assertEqual(r2["health"]["detail"], "全局守望：mac")
+
+        # 3) mac replies @linux Done while only win is global watcher -> must NOT report 全局守望：win
+        with self.store._lock:
+            self.store._conn.execute("DELETE FROM peers WHERE room='__any__' AND peer='mac'")
+            self.store._conn.commit()
+        await self.store.post_message(
+            room="demo-app:mac-parity-sync",
+            sender="mac",
+            kind="ask",
+            body="@linux Please double check signature result.",
+        )
+        d3 = self.store.get_room_detail(room="demo-app:mac-parity-sync")
+        self.assertNotIn("win", d3["health"]["detail"])
+
+        # 4) Backward compat: generic room with no OS hints / leading @mention still accepts remote win global watcher
+        await self.store.post_message(
+            room="demo-app:generic-sync",
+            sender="linux",
+            kind="ask",
+            body="Please check the latest build artifact.",
+            task="Check build artifact",
+        )
+        ov4 = self.store.get_dashboard_overview(status="open")
+        r4 = next(r for r in ov4["rooms"] if r["room"] == "demo-app:generic-sync")
+        self.assertEqual(r4["health"]["code"], "flowing")
+        self.assertEqual(r4["health"]["detail"], "全局守望：win")
+
     async def test_fifo_resource_locks_queue_expiry_and_blocking_wait(self) -> None:
         from datetime import datetime, timedelta, timezone
 

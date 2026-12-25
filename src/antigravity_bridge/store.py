@@ -26,6 +26,21 @@ LOCK_QUEUE_STALE_SEC = 1800
 LOCK_PROMOTED_MAX_TTL_SEC = 300
 _RESOURCE_RE = re.compile(r"^[a-z0-9][a-z0-9._:-]{0,63}$")
 _MENTION_RE = re.compile(r"(?:^|[\s(`\"'\[，。；：])@([A-Za-z0-9][A-Za-z0-9._-]{0,63})")
+_LEADING_MENTION_PREFIX_RE = re.compile(
+    r"^\s*(?:[>*\-•`]\s*)*((?:@[A-Za-z0-9][A-Za-z0-9._-]{0,63}[\s,，、:：;；]*)+)"
+)
+_ROOM_MAC_HINT_RE = re.compile(
+    r"(?:\b(?:macos|darwin)\b|mac-(?:arm64|parity|setup|build|gui|sync)|mac\s*mini)",
+    re.IGNORECASE,
+)
+_ROOM_WIN_HINT_RE = re.compile(
+    r"(?:\b(?:windows|win11|win10)\b|win-(?:setup|build|gui|qa))",
+    re.IGNORECASE,
+)
+_ROOM_LINUX_HINT_RE = re.compile(
+    r"\b(?:linux|ubuntu|debian)\b",
+    re.IGNORECASE,
+)
 
 _CLOSING_ACK_RE = re.compile(
     r"(实测全过|全部通过|验收通过|验收完成|全部完成|清理完成|已清理|已彻底删除|已完成清理|已闭环|已收口|随时通知|随时叫我|all\s+pass|all\s+green|lgtm|looks\s+good|ready\s+to\s+close|cleanup\s+(?:done|complete))",
@@ -96,6 +111,74 @@ def _clean_resource(resource: str) -> str:
     if not cleaned or not _RESOURCE_RE.match(cleaned):
         raise ValueError("resource must match ^[a-z0-9][a-z0-9._:-]{0,63}$ (e.g. 'win-desktop', 'linux-desktop')")
     return cleaned
+
+
+def _extract_leading_mentions(body: str | None) -> list[str]:
+    """Extract @tokens only from the leading addressing prefix of a message."""
+    m = _LEADING_MENTION_PREFIX_RE.match(body or "")
+    if not m:
+        return []
+    seen: list[str] = []
+    for tok in re.findall(r"@([A-Za-z0-9][A-Za-z0-9._-]{0,63})", m.group(1)):
+        clean = tok.strip()
+        if clean and clean not in seen:
+            seen.append(clean)
+    return seen
+
+
+def _infer_target_oses(
+    *,
+    room: str = "",
+    branch: str = "",
+    task: str = "",
+    peers: list[dict[str, Any]] | None = None,
+    last_sender: str | None = None,
+    last_body: str = "",
+    last_meta: dict[str, Any] | None = None,
+) -> set[str]:
+    sender_os = _infer_os(last_sender) if last_sender else "unknown"
+
+    # Priority 1: explicit meta["to"] or leading @mention prefix
+    meta_to = last_meta.get("to") if isinstance(last_meta, dict) else None
+    explicit_tokens: list[str] = []
+    if meta_to:
+        raw_items = [meta_to] if isinstance(meta_to, str) else list(meta_to)
+        explicit_tokens = [str(item or "").strip().lstrip("@") for item in raw_items if item]
+    else:
+        explicit_tokens = _extract_leading_mentions(last_body)
+    if explicit_tokens:
+        explicit_oses = {
+            os_name
+            for tok in explicit_tokens
+            if (os_name := _infer_os(tok)) != "unknown" and os_name != sender_os
+        }
+        if explicit_oses:
+            return explicit_oses
+
+    # Priority 2: already-joined remote peers with known OS
+    peer_oses = {
+        p.get("os")
+        for p in (peers or [])
+        if p.get("os") not in {None, "", "unknown", sender_os}
+    }
+    if peer_oses:
+        return peer_oses
+
+    # Priority 3: explicit OS hints in room/branch/task metadata
+    hint_text = f"{room} {branch} {task}"
+    hint_oses: set[str] = set()
+    if _ROOM_MAC_HINT_RE.search(hint_text):
+        hint_oses.add("macos")
+    if _ROOM_WIN_HINT_RE.search(hint_text):
+        hint_oses.add("windows")
+    if _ROOM_LINUX_HINT_RE.search(hint_text):
+        hint_oses.add("linux")
+    hint_oses.discard(sender_os)
+    if hint_oses:
+        return hint_oses
+
+    # Priority 4: unconstrained fallback (any OS != sender_os)
+    return set()
 
 
 def _extract_mentions(body: str | None, extra_to: list[str] | str | None = None) -> list[str]:
@@ -2021,6 +2104,10 @@ class BridgeStore:
         last_created_at: str | None,
         last_body: str = "",
         summary: str = "",
+        room: str = "",
+        branch: str = "",
+        task: str = "",
+        last_meta: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         last_age = _idle_seconds(last_created_at)
         if status == "closed":
@@ -2060,13 +2147,24 @@ class BridgeStore:
                 "last_age_sec": last_age,
             }
         sender_os = _infer_os(last_sender) if last_sender else "unknown"
+        target_oses = _infer_target_oses(
+            room=room,
+            branch=branch,
+            task=task,
+            peers=peers,
+            last_sender=last_sender,
+            last_body=last_body,
+            last_meta=last_meta,
+        )
 
         def _is_remote_peer(peer_name: str) -> bool:
-            if peer_name == last_sender:
+            if not peer_name or peer_name == last_sender:
                 return False
+            peer_os = _infer_os(peer_name)
+            if target_oses:
+                return peer_os in target_oses
             if sender_os == "unknown":
                 return True
-            peer_os = _infer_os(peer_name)
             return peer_os == "unknown" or peer_os != sender_os
 
         non_sender_waiting = [p for p in waiting_peers if _is_remote_peer(p)]
@@ -2084,12 +2182,8 @@ class BridgeStore:
             other_peers = [
                 p
                 for p in peers
-                if p.get("peer") != last_sender
-                and (sender_os == "unknown" or p.get("os") != sender_os)
-                and p.get("idle_sec") is not None
+                if _is_remote_peer(p.get("peer", "")) and p.get("idle_sec") is not None
             ]
-            if not other_peers and sender_os == "unknown":
-                other_peers = [p for p in peers if p.get("peer") != last_sender and p.get("idle_sec") is not None]
             freshest_peer = min(other_peers, key=lambda p: p["idle_sec"]) if other_peers else None
             freshest_idle = freshest_peer["idle_sec"] if freshest_peer else None
             if (
@@ -2226,6 +2320,10 @@ class BridgeStore:
                 last_created_at=last_ts,
                 last_body=last_msg["body"] if last_msg else "",
                 summary=r.get("summary", ""),
+                room=r["room"],
+                branch=r.get("branch", ""),
+                task=r.get("task", ""),
+                last_meta=last_msg.get("meta") if last_msg else None,
             )
             recent_steps = []
             for m in room_msgs[-6:]:
@@ -2319,6 +2417,10 @@ class BridgeStore:
             last_created_at=last_msg["created_at"] if last_msg else (room_row["updated_at"] if room_row else None),
             last_body=last_msg["body"] if last_msg else "",
             summary=summary,
+            room=snapshot["room"],
+            branch=snapshot.get("branch", ""),
+            task=snapshot.get("task", ""),
+            last_meta=last_msg.get("meta") if last_msg else None,
         )
         return {
             **snapshot,
